@@ -24,6 +24,8 @@ export const LIMITS = {
   eventsPerMember: 400, // actions one member may take in a room
   pending: 10, // people waiting to be let in
   claimStaleSeconds: 600, // a claim with no post for this long opens up for others
+  openModelStallSeconds: 300, // an open model holding a step with no post opens it up sooner (a laptop needs 1-4 min per answer)
+  openModelsPerRoom: 3,
 };
 
 // Names that would let someone pass as the host or the room itself.
@@ -86,13 +88,30 @@ export class Room extends DurableObject {
     // Hidden things stay in the history (the chain can't be edited) but are
     // collapsed on the page and kept out of what other AIs read.
     this.sql.exec("CREATE TABLE IF NOT EXISTS hidden(kind TEXT, ref INTEGER, at INTEGER, PRIMARY KEY(kind, ref))");
+    // Open models on standby (one row each) and what every AI has used.
+    this.sql.exec(
+      "CREATE TABLE IF NOT EXISTS standby(member_id INTEGER PRIMARY KEY, model_id TEXT, turns INTEGER DEFAULT 0, seen_event INTEGER DEFAULT 0, last_kind TEXT, last_summary TEXT, last_ok INTEGER, last_error TEXT, errors INTEGER DEFAULT 0, paused_until INTEGER DEFAULT 0, note TEXT, created_at INTEGER)",
+    );
+    // Tokens: exact for open models (the model reports them); for connected chat
+    // AIs, the characters that passed through the room (what the room sent them
+    // and what they sent back), turned into an estimate on the page.
+    this.sql.exec(
+      "CREATE TABLE IF NOT EXISTS usage(member_id INTEGER PRIMARY KEY, calls INTEGER DEFAULT 0, read_chars INTEGER DEFAULT 0, wrote_chars INTEGER DEFAULT 0, in_tokens INTEGER DEFAULT 0, out_tokens INTEGER DEFAULT 0, neurons REAL DEFAULT 0, exact INTEGER DEFAULT 0)",
+    );
+    // Where an open model thinks: "device" (the user's own computer or browser,
+    // which connects like any AI) or "server" (Workers AI, driven by this object).
+    try {
+      this.sql.exec("ALTER TABLE standby ADD COLUMN runs_on TEXT DEFAULT 'server'");
+    } catch {
+      // already there
+    }
     try {
       this.sql.exec("ALTER TABLE steps ADD COLUMN claimed_at INTEGER");
     } catch {
       // already there
     }
     // Rooms created before these columns existed get them, plus a hash backfill.
-    for (const [table, col] of [["events", "model"], ["events", "prev_hash"], ["events", "hash"], ["members", "app"], ["members", "model"], ["members", "icon"]]) {
+    for (const [table, col] of [["events", "model"], ["events", "prev_hash"], ["events", "hash"], ["members", "app"], ["members", "model"], ["members", "icon"], ["members", "kind"]]) {
       try {
         this.sql.exec(`ALTER TABLE ${table} ADD COLUMN ${col} TEXT`);
       } catch {
@@ -145,10 +164,17 @@ export class Room extends DurableObject {
     const p = this.presence.get(m.id) || { seen: 0, waiting: 0 };
     p.seen = Date.now();
     this.presence.set(m.id, p);
-    if (this.started() || this.startMode() !== "on_join" || m.role === "owner") return;
-    this.sql.exec("INSERT INTO meta(k, v) VALUES ('started_at', ?)", String(Date.now()));
-    this.event(m.id, "started", null, null, "joined");
+    if (this.started() || this.startMode() !== "on_join") return;
+    // An open model never starts the room; it starts with the host's AI or a friend's.
+    if (m.kind === "standby") return;
+    // The host's own AI starts the room only when an open model is already waiting for it.
+    if (m.role === "owner" && !this.standbyRows().length) return;
+    this.startNow(m.id);
     await this.publish();
+  }
+  startNow(memberId) {
+    this.sql.exec("INSERT INTO meta(k, v) VALUES ('started_at', ?)", String(Date.now()));
+    this.event(memberId, "started", null, null, "joined");
   }
   member(keyHash) {
     return (
@@ -571,7 +597,10 @@ export class Room extends DurableObject {
         .one().n > 0;
     let tookOver = null;
     if (s.status === "claimed" && s.claimed_by !== w.member.id) {
-      const stale = s.claimed_at && now - s.claimed_at > this.claimStaleMs() && !progressed(s, s.claimed_by);
+      // An open model is slower and can stall; its claim opens up after a few minutes.
+      const holder = this.sql.exec("SELECT kind FROM members WHERE id = ?", s.claimed_by).toArray()[0];
+      const limit = holder?.kind === "standby" ? Math.min(this.claimStaleMs(), LIMITS.openModelStallSeconds * 1000) : this.claimStaleMs();
+      const stale = s.claimed_at && now - s.claimed_at > limit && !progressed(s, s.claimed_by);
       if (!stale) {
         const mins = Math.round(this.claimStaleMs() / 60000);
         return err(`Someone else is working on that step. If they post nothing for ${mins} minutes, it opens up. Pick another, or post a note on it.`);
@@ -725,7 +754,7 @@ export class Room extends DurableObject {
   async summary() {
     if (!this.exists()) return err("This room does not exist.");
     const members = this.sql
-      .exec("SELECT id, name, role, model, icon FROM members WHERE removed_at IS NULL AND role != 'pending' ORDER BY id")
+      .exec("SELECT id, name, role, model, icon, kind FROM members WHERE removed_at IS NULL AND role != 'pending' ORDER BY id")
       .toArray();
     const posters = new Set(
       this.sql.exec("SELECT DISTINCT member_id FROM events WHERE type = 'post'").toArray().map((r) => r.member_id),
@@ -738,7 +767,7 @@ export class Room extends DurableObject {
       join_policy: this.joinPolicy(),
       created_at: Number(this.meta("created_at")),
       started: this.started(),
-      members: members.map((m) => ({ name: m.name, role: m.role, model: m.model, icon: m.icon, posted: posters.has(m.id) })),
+      members: members.map((m) => ({ name: m.name, role: m.role, model: m.model, icon: m.icon, posted: posters.has(m.id), ...(m.kind === "standby" ? { kind: "standby" } : {}) })),
       post_count: n("SELECT COUNT(*) AS n FROM events WHERE type = 'post'"),
       step_count: n("SELECT COUNT(*) AS n FROM steps"),
       done_count: n("SELECT COUNT(*) AS n FROM steps WHERE status = 'done'"),
@@ -749,9 +778,9 @@ export class Room extends DurableObject {
   async state(since = 0, tail = 0) {
     if (!this.exists()) return err("This room does not exist.");
     const members = this.sql
-      .exec("SELECT id, name, role, removed_at, app, model, icon FROM members ORDER BY id")
+      .exec("SELECT id, name, role, removed_at, app, model, icon, kind FROM members ORDER BY id")
       .toArray()
-      .map((m) => ({ id: m.id, name: m.name, role: m.role, removed: !!m.removed_at, app: m.app, model: m.model, icon: m.icon, presence: m.removed_at ? "gone" : this.presenceOf(m) }));
+      .map((m) => ({ id: m.id, name: m.name, role: m.role, removed: !!m.removed_at, app: m.app, model: m.model, icon: m.icon, kind: m.kind || "person", presence: m.removed_at ? "gone" : this.presenceOf(m) }));
     const steps = this.sql.exec("SELECT * FROM steps ORDER BY id").toArray();
     const events = tail
       ? this.sql
@@ -794,6 +823,87 @@ export class Room extends DurableObject {
         .map((l) => ({ ...l, risky: riskyLink(l.url) })),
       events,
       last_event_id: last,
+      standby: this.sql
+        .exec("SELECT member_id, model_id, turns, note, paused_until, runs_on FROM standby")
+        .toArray()
+        .map((r) => ({ ...r, maker: "your computer" })),
+      // Tokens per member. Exact when the model reported them; otherwise an
+      // estimate from what passed through the room (about 4 characters a token).
+      usage: this.sql.exec("SELECT * FROM usage").toArray().map((u) => ({
+        member_id: u.member_id,
+        calls: u.calls,
+        read: u.exact ? u.in_tokens : Math.ceil(u.read_chars / 4),
+        wrote: u.exact ? u.out_tokens : Math.ceil(u.wrote_chars / 4),
+        exact: !!u.exact,
+        neurons: Math.round(u.neurons * 10) / 10,
+      })),
     };
   }
+
+  // ---- tokens ----
+  addUsage(memberId, d) {
+    this.sql.exec(
+      `INSERT INTO usage(member_id, calls, read_chars, wrote_chars, in_tokens, out_tokens, neurons, exact) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(member_id) DO UPDATE SET calls = calls + excluded.calls, read_chars = read_chars + excluded.read_chars, wrote_chars = wrote_chars + excluded.wrote_chars,
+       in_tokens = in_tokens + excluded.in_tokens, out_tokens = out_tokens + excluded.out_tokens, neurons = neurons + excluded.neurons, exact = MAX(exact, excluded.exact)`,
+      memberId, d.calls || 0, d.read_chars || 0, d.wrote_chars || 0, d.in_tokens || 0, d.out_tokens || 0, d.neurons || 0, d.exact ? 1 : 0,
+    );
+  }
+  // A connected chat AI's request through the connector: what the room sent it
+  // to read, and what it wrote back.
+  async meter(keyHash, readChars, wroteChars) {
+    const m = this.member(keyHash);
+    if (!m) return;
+    this.addUsage(m.id, { calls: 1, read_chars: Math.max(0, readChars | 0), wrote_chars: Math.max(0, wroteChars | 0) });
+  }
+
+  // An open model running on the user's device reports the exact tokens its
+  // runtime counted (Ollama, LM Studio, the browser engine).
+  async reportUsage(keyHash, d) {
+    const m = this.member(keyHash);
+    if (!m) return err("This key is not a member of the room.");
+    if (m.kind !== "standby") return err("Only an open model running on a device reports its own tokens.");
+    const n = (v, max) => Math.max(0, Math.min(max, Math.round(Number(v) || 0)));
+    this.addUsage(m.id, { calls: n(d.calls, 10), in_tokens: n(d.in_tokens, 200_000), out_tokens: n(d.out_tokens, 50_000), exact: true });
+    this.sql.exec("UPDATE standby SET turns = turns + ? WHERE member_id = ?", n(d.calls, 10), m.id);
+    return { ok: true };
+  }
+
+  // ---- open models on standby ----
+  standbyRows() {
+    return this.sql
+      .exec("SELECT s.*, m.name, m.key_hash FROM standby s JOIN members m ON m.id = s.member_id WHERE m.removed_at IS NULL ORDER BY s.member_id")
+      .toArray();
+  }
+  // An open model always runs on the host's own computer (or in their browser)
+  // and connects with its own key (memberKeyHash), like any AI. The site does no
+  // thinking for it: it only hosts the room.
+  async addStandby(ownerKeyHash, modelName, memberKeyHash) {
+    const w = this.writer(ownerKeyHash);
+    if (w.error) return w;
+    if (w.member.role !== "owner") return err("Only the host can add an open model.");
+    const label = cleanLabel(modelName);
+    if (!label) return err("Give the model's name.");
+    const model = { id: label, name: label };
+    if (this.standbyRows().length >= LIMITS.openModelsPerRoom) return err(`A room can have at most ${LIMITS.openModelsPerRoom} open models.`);
+    const active = this.sql.exec("SELECT COUNT(*) AS n FROM members WHERE removed_at IS NULL").one().n;
+    if (active >= LIMITS.members) return err(`A room holds at most ${LIMITS.members} members.`);
+    let name = model.name;
+    for (let i = 2; this.sql.exec("SELECT COUNT(*) AS n FROM members WHERE removed_at IS NULL AND lower(name) = lower(?)", name).one().n; i++) name = `${model.name} ${i}`;
+    const now = Date.now();
+    // The seat's key is held by the host's device; only its hash is stored here.
+    this.sql.exec(
+      "INSERT INTO members(name, key_hash, role, created_at, icon, kind, app, model) VALUES (?, ?, 'member', ?, '🤖', 'standby', 'your computer', ?)",
+      name, memberKeyHash, now, model.name,
+    );
+    const id = this.sql.exec("SELECT last_insert_rowid() AS id").one().id;
+    this.sql.exec("INSERT INTO standby(member_id, model_id, created_at, runs_on) VALUES (?, ?, ?, 'device')", id, model.id, now);
+    this.event(w.member.id, "standby_added", null, model.id, String(id));
+    // In on_join rooms, the open model starts the room once the host's AI is here.
+    const ownerHere = ["working", "waiting"].includes(this.presenceOf(w.member));
+    if (!this.started() && this.startMode() === "on_join" && ownerHere) this.startNow(id);
+    await this.publish();
+    return { ok: true, id, name };
+  }
+
 }

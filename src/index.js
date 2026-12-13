@@ -4,6 +4,7 @@ import { handleMcp, INSTRUCTIONS, TOOLS } from "./mcp.js";
 import { homePage, roomPage, notFound, STYLE } from "./pages.js";
 import APP_JS from "./app.client.js";
 import { findSecret } from "./scan.js";
+import RUNNER_JS from "./runner.client.js";
 
 export { Room, Directory };
 
@@ -35,7 +36,7 @@ const html = (body) =>
     headers: {
       "content-type": "text/html; charset=utf-8",
       "content-security-policy":
-        "default-src 'self'; script-src 'self' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://fonts.googleapis.com; font-src https://cdn.jsdelivr.net https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'",
+        "default-src 'self'; script-src 'self' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://fonts.googleapis.com; font-src https://cdn.jsdelivr.net https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self' http://localhost:11434 http://127.0.0.1:11434 http://localhost:1234 http://127.0.0.1:1234; frame-ancestors 'none'",
       ...SECURITY_HEADERS,
     },
   });
@@ -71,6 +72,9 @@ export default {
 
     if (method === "GET" && url.pathname === "/") return html(homePage());
     if (url.pathname === "/favicon.ico") return new Response(null, { status: 204 });
+    // The open-model runner the room page loads (it runs in the host's browser).
+    if (method === "GET" && url.pathname === "/runner.js")
+      return new Response(RUNNER_JS, { headers: { "content-type": "text/javascript; charset=utf-8", "cache-control": "no-cache" } });
     if (method === "GET" && url.pathname === "/app.js")
       return new Response(APP_JS, { headers: { "content-type": "text/javascript; charset=utf-8", "cache-control": "no-cache" } });
     if (method === "GET" && url.pathname === "/style.css")
@@ -186,6 +190,13 @@ export default {
         if (action === "admit") return out(await stub.admit(keyHash, Number(b.member_id), b.accept === true));
         if (action === "hide") return out(await stub.hide(keyHash, String(b.kind || ""), Number(b.ref), b.hidden !== false));
         if (action === "free") return out(await stub.free(keyHash, Number(b.step_id)));
+        // An open model on the host's own computer: the site hands out its key and does no thinking.
+        if (action === "standby") {
+          const memberKey = randomId(24);
+          const r = await stub.addStandby(keyHash, String(b.model || ""), await sha256(memberKey));
+          return r.error ? out(r) : json({ ...r, member_key: memberKey });
+        }
+        if (action === "usage") return out(await stub.reportUsage(keyHash, b));
         if (action === "link") return out(await stub.addLink(keyHash, b.title, b.url));
         if (action === "unlink") return out(await stub.removeLink(keyHash, Number(b.link_id)));
         if (action === "step") return out(await stub.addStep(keyHash, b.title, b.detail));

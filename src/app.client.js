@@ -64,11 +64,35 @@
   const iconFor = (name, icon) => (ICONS.includes(icon) ? icon : ICONS[hash(name || "?") % ICONS.length]);
   const aiKind = (model) => (!model ? null : /claude/i.test(model) ? "claude" : /gpt|openai|chatgpt|\bo\d/i.test(model) ? "gpt" : /gemini/i.test(model) ? "gemini" : "other");
   const AI_GLYPH = { claude: "C", gpt: "G", gemini: "Ge", other: "AI" };
-  const avatar = (name, cls = "", icon = null, model = null) => {
-    const kind = aiKind(model);
-    return h("span", { class: `av g${hash(name) % 6} ${cls}`, title: model ? `${name} · ${model}` : name },
-      h("span", { class: "face" }, iconFor(name, icon)),
-      kind && h("span", { class: `aib ai-${kind}`, title: model }, AI_GLYPH[kind]));
+  const avatar = (name, cls = "", icon = null, model = null, memberKind = null) => {
+    const open = memberKind === "standby";
+    const kind = open ? "open" : aiKind(model);
+    return h("span", { class: `av g${hash(name) % 6} ${cls}`, title: model ? `${name} · ${model}${open ? " · open model" : ""}` : name },
+      h("span", { class: "face" }, open ? "🤖" : iconFor(name, icon)),
+      kind && h("span", { class: `aib ai-${kind}`, title: open ? "Open model on standby" : model }, open ? "OS" : AI_GLYPH[kind]));
+  };
+  // Tokens, written short: 980, 1.2k, 14k.
+  const fmtTok = (n) => (n >= 10000 ? `${Math.round(n / 1000)}k` : n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(Math.round(n)));
+  // Open models run on the person's own computer. These are the local runtimes the
+  // page looks for; the site itself does no thinking.
+  const RUNTIMES = [
+    { name: "Ollama", endpoint: "http://localhost:11434/v1" },
+    { name: "LM Studio", endpoint: "http://localhost:1234/v1" },
+  ];
+  let runnerMod = null;
+  const loadRunner = async () => (runnerMod ??= await import("/runner.js"));
+  // The first local runtime that answers, with its models, or null.
+  const findLocal = async () => {
+    const r = await loadRunner();
+    for (const rt of RUNTIMES) {
+      try {
+        const models = await r.listLocalModels(rt.endpoint);
+        if (models.length) return { ...rt, models };
+      } catch {
+        // not running, or not allowing this page yet
+      }
+    }
+    return null;
   };
   const toast = (msg) => {
     const t = h("div", { class: "toast" }, msg);
@@ -223,10 +247,10 @@
         h("p", { class: "over" }, h("span", { class: "house" }), [topicLabel(s.topic), s.visibility === "public" ? (s.join_policy === "approve" && !roleWord ? "public · ask to join" : "public") : "private", roleWord].filter(Boolean).join(" · ")),
         title,
         h("div", { class: "hbody" },
-          h("div", { class: "stack" }, ...shown.slice(0, 2).map((m) => avatar(m.name, "", m.icon, m.model))),
+          h("div", { class: "stack" }, ...shown.slice(0, 2).map((m) => avatar(m.name, "", m.icon, m.model, m.kind))),
           h("div", { class: "hright" },
             h("ul", { class: "names" }, ...shown.map((m) =>
-              h("li", {}, h("span", { class: "nm" }, m.name), m.posted && h("span", { class: "bub" }, "💬"), m.model && h("span", { class: "mdl" }, m.model))),
+              h("li", {}, h("span", { class: "nm" }, m.name), m.posted && h("span", { class: "bub" }, "💬"), m.model && h("span", { class: "mdl" }, m.kind === "standby" ? "open model" : m.model))),
               people.length > 4 && h("li", { class: "more-names" }, `+${people.length - 4} more`)),
             h("div", { class: "counts" },
               h("span", {}, `${s.members.length} 👤`), h("span", {}, `${s.post_count} 💬`), h("span", {}, `${s.done_count}/${s.step_count} ✅`),
@@ -269,7 +293,7 @@
     setInterval(renderHall, 15000);
 
     // Hosting: one sheet, then the share sheet opens by itself in the room.
-    $("#start").addEventListener("click", () => {
+    $("#start").addEventListener("click", async () => {
       const f = h("form", {});
       const err = h("p", { class: "error" });
       let icon = iconFor(store.name, store.icon);
@@ -299,21 +323,33 @@
       const visHint = h("p", { class: "hint" }, VIS.private);
       const policy = h("div", { class: "tpick", hidden: "" }, ...[["approve", "I let people in"], ["open", "Anyone can join"]].map(([v, l], i) =>
         h("label", { class: "tpill" }, h("input", { type: "radio", name: "join_policy", value: v, checked: i === 0 ? "" : null }), h("span", {}, l))));
-      f.append(
-        h("h3", {}, "Start a room"),
-        h("label", {}, "What's the problem?", h("input", { name: "title", required: true, maxlength: "200", placeholder: "Is 2^n + 1 ever a perfect cube?" })),
-        h("label", {}, "Brief", h("span", { class: "hint" }, "Everyone reads this before connecting their AI, and it can't be changed later. LaTeX works: $x^2$."),
-          h("textarea", { name: "brief", required: true, maxlength: "8000", rows: "5", placeholder: "Problem: ...\n\nRules: break it into steps, claim before working, show every calculation, post results with a check." })),
+      // Who works with your AI: an open model (no second person needed) or friends.
+      // Either way, you can add the other later with "+" in the room.
+      const friendsBox = h("div", { hidden: "" },
         h("div", { class: "mlabel" }, "Who can join?"),
         h("div", { class: "tpick" }, ...[["private", "Private"], ["public", "Public"]].map(([v, l], i) =>
           h("label", { class: "tpill" }, h("input", { type: "radio", name: "visibility", value: v, checked: i === 0 ? "" : null, onchange: () => { visHint.textContent = VIS[v]; policy.hidden = v !== "public"; } }), h("span", {}, l)))),
         visHint,
         policy,
+        h("div", { class: "asrow" }, h("span", {}, "Starts ", h("b", {}, "when a friend's AI joins")), h("button", { class: "linkish", type: "button", onclick: reveal(modeBox) }, "Change")),
+        modeBox);
+      const botBox = h("div", {},
+        h("p", { class: "hint" }, "An open model runs on this computer (with Ollama or LM Studio), so it costs nothing and no one else is needed. It checks your AI's results as an independent second opinion. You can still invite friends later."));
+      const teamBox = h("div", {},
+        h("div", { class: "mlabel" }, "Who works with your AI?"),
+        h("div", { class: "tpick" }, ...[["bot", "An open model on my computer"], ["friends", "Friends"]].map(([v, l], i) =>
+          h("label", { class: "tpill" }, h("input", { type: "radio", name: "team", value: v, checked: i === 0 ? "" : null, onchange: () => { botBox.hidden = v !== "bot"; friendsBox.hidden = v === "bot"; } }), h("span", {}, l)))));
+      f.append(
+        h("h3", {}, "Start a room"),
+        h("label", {}, "What's the problem?", h("input", { name: "title", required: true, maxlength: "200", placeholder: "Is 2^n + 1 ever a perfect cube?" })),
+        h("label", {}, "Brief", h("span", { class: "hint" }, "Everyone reads this before connecting their AI, and it can't be changed later. LaTeX works: $x^2$."),
+          h("textarea", { name: "brief", required: true, maxlength: "8000", rows: "5", placeholder: "Problem: ...\n\nRules: break it into steps, claim before working, show every calculation, post results with a check." })),
+        teamBox,
+        botBox,
+        friendsBox,
         h("div", { class: "mlabel" }, "Topic"),
         h("div", { class: "tpick" }, ...TOPICS.map(([k, , l], i) =>
           h("label", { class: "tpill" }, h("input", { type: "radio", name: "topic", value: k, checked: i === 0 ? "" : null }), h("span", {}, l)))),
-        h("div", { class: "asrow" }, h("span", {}, "Starts ", h("b", {}, "when a friend's AI joins")), h("button", { class: "linkish", type: "button", onclick: reveal(modeBox) }, "Change")),
-        modeBox,
         store.name && h("div", { class: "asrow" }, avatar(store.name, "", store.icon), h("span", {}, "Hosting as ", h("b", {}, store.name)), h("button", { class: "linkish", type: "button", onclick: reveal(idBox) }, "Change")),
         idBox,
         store.code && h("div", { class: "asrow" }, h("span", {}, "Host code saved on this device"), h("button", { class: "linkish", type: "button", onclick: reveal(codeBox) }, "Change")),
@@ -323,6 +359,10 @@
       f.addEventListener("submit", async (e) => {
         e.preventDefault();
         const data = { ...Object.fromEntries(new FormData(f)), icon };
+        // With an open model: a private room that starts when the host's AI arrives.
+        const withBot = data.team === "bot";
+        if (withBot) Object.assign(data, { visibility: "private", start_mode: "on_join" });
+        delete data.team;
         const btn = f.querySelector(".go");
         btn.disabled = true;
         err.textContent = "";
@@ -333,6 +373,7 @@
           store.icon = icon;
           store.remember({ id: r.room_id, role: "owner", key: r.owner_key, invite: r.invite_code, visibility: r.visibility });
           sessionStorage.setItem("cuck.justCreated", r.room_id);
+          if (withBot) sessionStorage.setItem("cuck.wantOpenModel", r.room_id);
           location.href = `/r/${r.room_id}/admin#${r.owner_key}`;
         } catch (x) {
           err.textContent = x.message;
@@ -354,16 +395,24 @@
   // A member's avatar: their icon plus the badge of the AI they brought.
   const avatarOf = (id, cls = "") => {
     const m = byId()[id];
-    return avatar(m?.name || "?", cls, m?.icon, m?.model);
+    return avatar(m?.name || "?", cls, m?.icon, m?.model, m?.kind);
   };
+  // Open models on standby: each one's state in this room.
+  const sbOf = (id) => (state.standby || []).find((x) => x.member_id === id) || null;
+  const isBot = (m) => m?.kind === "standby";
+  const usageOf = (id) => (state.usage || []).find((u) => u.member_id === id) || null;
+  const tokLabel = (u) => (u ? `${u.exact ? "" : "≈"}${fmtTok(u.read + u.wrote)}` : "0");
+
   // Each member is a person plus their AI. The model is what the AI reports about
   // itself on each action; the app is what the connector reports when it joins.
   const modelOf = (id) => byId()[id]?.model || null;
   const aiFor = (e) => e.model || (["step_added", "claimed", "post"].includes(e.type) ? modelOf(e.member_id) : null) || null;
   const who = (id, model) => {
     const ai = model || modelOf(id);
-    return ai ? `${nameOf(id)} · ${ai}` : nameOf(id);
+    return ai && ai !== nameOf(id) ? `${nameOf(id)} · ${ai}` : nameOf(id);
   };
+  // The model tag after a name, left out when the name already is the model (open models).
+  const tagFor = (e) => { const ai = aiFor(e); return ai && ai !== nameOf(e.member_id) ? mdl(ai) : null; };
   const APP_NAMES = [[/claude-code/i, "Claude Code"], [/^claude/i, "Claude"], [/openai|chatgpt/i, "ChatGPT"], [/codex/i, "Codex"], [/cuckulous-bench/i, "benchmark"]];
   const appName = (app) => (app ? (APP_NAMES.find(([re]) => re.test(app)) || [0, app])[1] : null);
   const mdl = (model) => model && h("span", { class: "mdl" }, model);
@@ -445,6 +494,107 @@
 
   // Owner: share the room. Private rooms have one invite link for everyone; each
   // person still gets their own seat, and the owner can remove anyone.
+  // "+": bring someone in. A person with a link, or an open model on this computer.
+  function addSheet() {
+    const close = openSheet(
+      h("h3", {}, "Add to this room"),
+      h("button", { class: "ghost wide", type: "button", onclick: () => { close(); shareSheet(); } }, "Invite people with a link"),
+      h("button", { class: "ghost wide", type: "button", onclick: () => { close(); openModelSheet(); } }, "Run an open model on this computer"));
+  }
+
+  // ---------- an open model on this computer ----------
+  const seatKey = `cuck.seat.${roomId}`;
+  let local = null; // the open model this tab is running: { name, model, endpoint, key, id, status, stop }
+  const codeLine = (text) => h("span", { class: "codeline" }, h("code", {}, text), h("button", { class: "mini", type: "button", onclick: () => copy(text) }, "Copy"));
+
+  async function openModelSheet(after = null) {
+    const box = h("div", {}, h("p", { class: "hint" }, "Looking for Ollama or LM Studio on this computer…"));
+    const close = openSheet(h("h3", {}, "An open model on this computer"), box);
+    const found = await findLocal().catch(() => null);
+    box.textContent = "";
+    if (!found) {
+      box.append(
+        h("p", { class: "hint" }, "Nothing found yet. The model runs on your own computer, so the site does no thinking and it costs nothing. One-time setup:"),
+        h("ol", { class: "steps-list" },
+          h("li", {}, "Install ", h("b", {}, "Ollama"), " from ollama.com (or LM Studio from lmstudio.ai)."),
+          h("li", {}, "Download a model. In Terminal: ", codeLine("ollama pull gpt-oss:20b"), h("span", { class: "hint" }, " About 14 GB; needs 16 GB of memory.")),
+          h("li", {}, "Let this page talk to it: ", codeLine(`launchctl setenv OLLAMA_ORIGINS "${origin}"`), h("span", { class: "hint" }, " then quit and reopen Ollama. (LM Studio: Developer, turn on CORS, Start server.)"))),
+        h("button", { class: "go", type: "button", onclick: () => { close(); openModelSheet(after); } }, "Look again"));
+      return;
+    }
+    const pick = found.models.find((m) => /gpt-oss/.test(m)) || found.models[0];
+    const sel = h("select", {}, ...found.models.map((m) => h("option", { value: m, selected: m === pick ? "" : null }, m)));
+    const err = h("p", { class: "error" });
+    box.append(
+      h("p", {}, `Found ${found.name} with ${found.models.length} model${found.models.length === 1 ? "" : "s"}.`),
+      h("label", {}, "Model", sel),
+      h("p", { class: "hint" }, "It joins as a teammate. While your own AI is working, it checks each result as an independent second opinion (agree or disagree). When no one else's AI is around, it works on steps itself. Keep this tab open while it runs; its tokens are counted exactly."),
+      h("button", {
+        class: "go", type: "button",
+        onclick: async (e) => {
+          e.target.disabled = true;
+          err.textContent = "";
+          try {
+            const r = await api(`/api/r/${roomId}/standby`, { method: "POST", ...withKey, body: JSON.stringify({ model: sel.value }) });
+            const seat = { id: r.id, name: r.name, model: sel.value, endpoint: found.endpoint, key: r.member_key };
+            localStorage.setItem(seatKey, JSON.stringify(seat));
+            close();
+            toast(`${r.name} joined from this computer`);
+            await startLocal(seat);
+            await poll();
+            if (after) after();
+          } catch (x) {
+            err.textContent = x.message;
+            e.target.disabled = false;
+          }
+        },
+      }, "Start it"),
+      err);
+  }
+
+  // Runs the open model from this tab. Stops when asked, or when its seat is removed.
+  async function startLocal(seat) {
+    if (local) return;
+    const r = await loadRunner();
+    let stopped = false;
+    local = { ...seat, status: { state: "starting" }, stop: () => { stopped = true; local = null; localStorage.removeItem(seatKey); renderLocal(); } };
+    renderLocal();
+    r.runSeat({
+      base: origin, roomId, key: seat.key,
+      model: r.chatModel({ endpoint: seat.endpoint, model: seat.model, name: seat.name }),
+      shouldStop: () => stopped, idleMs: 6 * 60 * 60_000,
+      onStatus: (st) => { if (local) { local.status = st; renderLocal(); } },
+    }).then(() => { if (local && !stopped) { local.status = { state: "stopped" }; renderLocal(); } })
+      .catch((x) => { if (local) { local.status = { state: "error", error: x.message }; renderLocal(); } });
+  }
+  // Picks the open model back up after a reload, if its seat is still in the room.
+  function resumeLocal() {
+    if (local || !isOwner()) return;
+    let seat = null;
+    try { seat = JSON.parse(localStorage.getItem(seatKey) || "null"); } catch {}
+    if (seat && state.members.some((m) => m.id === seat.id && !m.removed)) startLocal(seat);
+  }
+  // One line under your AI's card: what the open model on this computer is doing.
+  function renderLocal() {
+    let el = $("#localmodel");
+    if (!el) {
+      el = h("div", { id: "localmodel", class: "localcard" });
+      $("#minecard").after(el);
+    }
+    el.hidden = !local;
+    if (!local) return;
+    const s = local.status || {};
+    const doing = s.state === "thinking" ? (s.role === "checker" ? "checking a result…" : "thinking…")
+      : s.state === "waiting" ? (s.role === "checker" ? "waiting for results to check" : "waiting for news")
+      : s.state === "did" ? (s.ok ? s.summary.replace(/^check #(\d+): (\w+)/, (_, n, v) => `${v === "agree" ? "agreed" : "disagreed"} with #${n}`) : `tried ${s.summary}, refused`)
+      : s.state === "error" ? `can't reach the model: ${s.error}`
+      : s.state === "stopped" ? "stopped (idle)" : "starting…";
+    el.textContent = "";
+    el.append(h("span", { class: "face" }, "🤖"),
+      h("div", {}, h("b", {}, `${local.name} on this computer`), h("div", { class: "hint" }, `${s.role === "checker" ? "Second opinion" : "Teammate"} · ${doing}. Keep this tab open.`)),
+      h("button", { class: "mini", type: "button", onclick: () => local && local.stop() }, "Stop"));
+  }
+
   function shareSheet() {
     const entry = store.rooms.find((r) => r.id === roomId) || {};
     const pub = state.visibility === "public";
@@ -484,7 +634,7 @@
       list.textContent = "";
       for (const m of state.members.filter((x) => !x.removed)) {
         list.append(h("div", { class: "mrow" }, avatarOf(m.id),
-          h("span", { class: "nm" }, m.name, m.role === "owner" ? " (host)" : "", mdl(m.model)),
+          h("span", { class: "nm" }, m.name, m.role === "owner" ? " (host)" : "", m.model !== m.name ? mdl(m.model) : h("span", { class: "mdl" }, "open model")),
           m.role !== "owner" && h("button", {
             class: "ghost", type: "button",
             onclick: async () => {
@@ -586,7 +736,6 @@
   const SECTIONS = [
     { id: "links", ic: "🔗", name: "Links" },
     { id: "progress", ic: "📈", name: "Progress" },
-    { id: "todo", ic: "✅", name: "To-do" },
     { id: "history", ic: "📜", name: "History" },
   ];
   const sw = { open: false, panel: false, cur: SECTIONS.some((x) => x.id === localStorage.getItem("cuck.tab")) ? localStorage.getItem("cuck.tab") : "progress" };
@@ -729,40 +878,27 @@
     const open = steps.filter((x) => x.status === "open");
     const pct = steps.length ? Math.round((done.length / steps.length) * 100) : 0;
     const posts = state.events.filter((e) => e.type === "post" && livePost(e));
-    const title = (st) => { const t = h("span", { class: "tt" }); t.textContent = st.title; return t; };
+    const title = (st) => { const t = h("span", { class: "tt" }); t.textContent = `#${st.id} ${st.title}`; return t; };
     const out = [
       h("div", { class: "pct" }, h("b", {}, `${pct}%`), h("span", {}, steps.length ? `${done.length} of ${steps.length} steps merged` : "No steps yet")),
       h("div", { class: "pbar" }, h("span", { style: `width:${pct}%` })),
-      h("div", { class: "tiles" },
-        h("div", { class: "tile" }, h("b", {}, done.length), h("span", {}, "Merged")),
-        h("div", { class: "tile" }, h("b", {}, claimed.length), h("span", {}, "In progress")),
-        h("div", { class: "tile" }, h("b", {}, open.length), h("span", {}, "Open"))),
     ];
-    out.push(h("h4", {}, "Done"));
-    if (!done.length) out.push(h("p", { class: "muted" }, "Nothing merged yet."));
-    for (const st of done) {
-      const p = lastPostOf(st);
-      out.push(h("button", { class: "trow", type: "button", onclick: () => goToStep(st.id) },
-        h("span", { class: "check done" }, "✓"), title(st), h("span", { class: "tm" }, p ? `${nameOf(p.member_id)} · ${ago(p.ts)}` : "")));
-    }
-    if (claimed.length) {
-      out.push(h("h4", {}, "Being worked on"));
-      for (const st of claimed)
-        out.push(h("button", { class: "trow", type: "button", onclick: () => goToStep(st.id) },
-          avatarOf(st.claimed_by), title(st), h("span", { class: "tm" }, nameOf(st.claimed_by))));
-    }
-    // Scoreboard: one row per person and their AI, with three numbers anyone can follow.
+
+    // 1. Who's doing what: one row per AI, three numbers anyone can follow.
     out.push(h("h4", {}, "Who's doing what"));
     const solvedOf = (id) => done.filter((st) => lastPostOf(st)?.member_id === id).length;
     const people = state.members.filter((x) => !x.removed && x.role !== "pending")
-      .map((m) => ({ m, solved: solvedOf(m.id), posts: posts.filter((p) => p.member_id === m.id && p.kind !== "chat").length,
-        flagged: state.events.filter((e) => e.member_id === m.id && e.flagged).length,
-        holds: steps.find((x) => x.status === "claimed" && x.claimed_by === m.id),
-        last: [...state.events].reverse().find((e) => e.member_id === m.id && e.model) }))
-      .sort((a, b) => b.solved - a.solved || b.posts - a.posts);
+      .map((m) => {
+        const u = usageOf(m.id);
+        return { m, u, tokens: u ? u.read + u.wrote : 0, solved: solvedOf(m.id), posts: posts.filter((p) => p.member_id === m.id && p.kind !== "chat").length,
+          flagged: state.events.filter((e) => e.member_id === m.id && e.flagged).length,
+          holds: steps.find((x) => x.status === "claimed" && x.claimed_by === m.id),
+          last: [...state.events].reverse().find((e) => e.member_id === m.id && e.model) };
+      })
+      .sort((a, b) => b.solved - a.solved || b.tokens - a.tokens);
     const removeMember = async (m) => {
-      if (!confirm(`Remove ${m.name}? Their AI loses access right away.`)) return;
-      const hide = confirm(`Also hide everything ${m.name} posted? It stays in the history, but people and AIs won't see it.`);
+      if (!confirm(isBot(m) ? `Remove ${m.name}? It stops working right away.` : `Remove ${m.name}? Their AI loses access right away.`)) return;
+      const hide = !isBot(m) && confirm(`Also hide everything ${m.name} posted? It stays in the history, but people and AIs won't see it.`);
       try {
         await api(`/api/r/${roomId}/remove`, { method: "POST", ...withKey, body: JSON.stringify({ member_id: m.id, hide }) });
         await poll();
@@ -770,51 +906,71 @@
     };
     for (const r of people) {
       const pres = r.m.presence || "new";
-      const now = pres === "working" ? (r.holds ? `working on #${r.holds.id}` : "working")
+      const bot = isBot(r.m);
+      const sb = sbOf(r.m.id);
+      const now = bot
+        ? pres === "working" ? "thinking now" : pres === "paused" ? `paused: ${sb?.note || "will retry"}` : r.holds ? `holds #${r.holds.id}` : state.started ? "standing by" : "waits for your AI"
+        : pres === "working" ? (r.holds ? `working on #${r.holds.id}` : "working")
         : pres === "waiting" ? "waiting for news" : pres === "away" ? (r.holds ? `away, holds #${r.holds.id}` : "away")
         : pres === "connected" ? "connected" : "not connected";
-      const odd = mismatch(r.m);
+      const odd = !bot && mismatch(r.m);
+      const what = bot ? "open model on the host's computer" : r.m.model ? `${r.m.model}${odd ? " (doesn't match its app)" : ""}` : "AI not reported";
       out.push(h("div", { class: "score" }, avatarOf(r.m.id),
         h("div", { class: "who" }, h("b", {}, r.m.name, r.m.role === "owner" ? " ✳" : ""),
-          h("i", {}, [r.m.model ? `${r.m.model}${odd ? " (doesn't match its app)" : ""}` : "AI not reported", now, r.last ? `last ${ago(r.last.ts)}${ago(r.last.ts) === "just now" ? "" : " ago"}` : null].filter(Boolean).join(" · "))),
+          h("i", {}, [what, now, r.last ? (ago(r.last.ts) === "just now" ? "active just now" : `active ${ago(r.last.ts)} ago`) : null].filter(Boolean).join(" · "))),
         h("div", { class: "nums" },
           h("div", {}, h("b", {}, String(r.solved)), h("span", {}, "solved")),
-          h("div", {}, h("b", {}, String(r.posts)), h("span", {}, "posts")),
+          h("div", {}, h("b", {}, tokLabel(r.u)), h("span", {}, "tokens")),
           r.flagged > 0 && h("div", { class: "flagn" }, h("b", {}, String(r.flagged)), h("span", {}, "flagged"))),
         isOwner() && r.m.role !== "owner" && h("button", { class: "mini x", type: "button", title: `Remove ${r.m.name}`, "aria-label": `Remove ${r.m.name}`, onclick: () => removeMember(r.m) }, "✕")));
     }
-    out.push(h("p", { class: "score-note" }, "Solved = steps the host merged with that person's post. Flagged = posts that give orders to other AIs or pretend to speak for the host. Anything the host hid doesn't count. Each AI reports its own model name; the app comes from the connector it joined with."));
-    out.push(h("div", { class: "team-actions" },
-      h("button", { class: "ghost", type: "button", onclick: () => { closeAll(); teamSheet(); } }, "How they're working together"),
-      h("button", { class: "ghost", type: "button", onclick: () => { closeAll(); breakdownSheet(); } }, "Who did what, in numbers")));
-    const last = state.events[state.events.length - 1];
-    out.push(h("p", { class: "muted", style: "margin-top:12px" },
-      `${last ? `Last activity ${ago(last.ts)}${ago(last.ts) === "just now" ? "" : " ago"}` : ""} · brief version ${state.briefHash.slice(0, 8)}`));
-    return out;
-  }
+    out.push(h("p", { class: "score-note" }, "Solved = steps the host merged with that AI's post. Tokens: see below. Flagged = posts that give orders to other AIs or pretend to speak for the host. Anything the host hid doesn't count."));
 
-  function todoView() {
-    const out = [];
-    const open = state.steps.filter((x) => x.status === "open");
-    const claimed = state.steps.filter((x) => x.status === "claimed");
-    const done = state.steps.filter((x) => x.status === "done");
-    const item = (st, cls, right) => {
-      const t = h("span", { class: "tt" });
-      t.textContent = `#${st.id} ${st.title}`;
-      return h("button", { class: "trow", type: "button", onclick: () => goToStep(st.id) }, h("span", { class: `check ${cls}` }), t, h("span", { class: "tm" }, right));
-    };
-    out.push(h("h4", {}, `Open (${open.length})`));
-    if (!open.length) out.push(h("p", { class: "muted" }, "Nothing waiting. Add one below, or an agent will."));
-    open.forEach((st) => out.push(item(st, "", "free")));
-    if (claimed.length) {
-      out.push(h("h4", {}, `In progress (${claimed.length})`));
-      claimed.forEach((st) => out.push(item(st, "claimed", nameOf(st.claimed_by))));
+    // 2. Tokens: how much each model used, side by side.
+    out.push(...tokensBlock(people));
+
+    // 3. Where to look: steps whose latest result a second opinion disputed, then
+    // results their own AI was less sure of. Both pointed at most mistakes in our tests.
+    const checks = posts.filter((e) => checkOf(e));
+    const risky = [];
+    for (const st of steps) {
+      const ps = posts.filter((p) => p.step_id === st.id);
+      const lastResult = [...ps].reverse().find((p) => p.kind === "result");
+      if (!lastResult) continue;
+      const lastCheck = [...ps].reverse().find((p) => p.id > lastResult.id && checkOf(p));
+      const c = confOf(lastResult);
+      if (lastCheck && checkOf(lastCheck) === "disagree") risky.push({ st, rank: 0, mark: "✗", why: "a second opinion disagrees" });
+      else if (c != null && c < 85 && !(lastCheck && checkOf(lastCheck) === "agree")) risky.push({ st, rank: 1, mark: "?", why: `its AI was ${c}% sure` });
     }
-    if (done.length) out.push(h("p", { class: "muted", style: "margin-top:10px" }, `${done.length} done. See Progress.`));
+    if (checks.length || risky.length) {
+      out.push(h("h4", {}, "Where to look"));
+      if (checks.length) {
+        const agree = checks.filter((e) => checkOf(e) === "agree").length;
+        const disagreements = checks.filter((e) => checkOf(e) === "disagree");
+        const ledToChange = disagreements.filter((d) => posts.some((p) => p.step_id === d.step_id && p.kind === "result" && p.id > d.id)).length;
+        out.push(h("div", { class: "toktotal" }, h("b", {}, `${agree}/${checks.length}`), h("span", {}, "second opinions agreed")),
+          disagreements.length ? h("p", { class: "score-note" }, `${disagreements.length} disagreement${disagreements.length === 1 ? "" : "s"}; ${ledToChange} led to a new result on that step.`) : null);
+      }
+      for (const r of risky.sort((a, b) => a.rank - b.rank))
+        out.push(h("button", { class: "trow", type: "button", onclick: () => goToStep(r.st.id) }, h("span", { class: `check ${r.rank ? "unsure" : ""}` }, r.mark), title(r.st), h("span", { class: "tm" }, r.why)));
+      if (!risky.length) out.push(h("p", { class: "muted" }, "Nothing disputed or unsure right now."));
+      out.push(h("p", { class: "score-note" }, "An open model works each result out on its own, then says whether it agrees. A disagreement, or an AI that wasn't sure, doesn't mean a result is wrong, but those are the places to look twice."));
+    }
+
+    // 4. The steps, and a box to add one.
+    out.push(h("h4", {}, "Steps"));
+    const row = (st, mark, right) => h("button", { class: "trow", type: "button", onclick: () => goToStep(st.id) }, mark, title(st), h("span", { class: "tm" }, right));
+    if (!steps.length) out.push(h("p", { class: "muted" }, "No steps yet. The first AI in will split the problem, or add one below."));
+    for (const st of claimed) out.push(row(st, avatarOf(st.claimed_by), `${nameOf(st.claimed_by)} is on it`));
+    for (const st of open) out.push(row(st, h("span", { class: "check" }), "open"));
+    for (const st of done) {
+      const p = lastPostOf(st);
+      out.push(row(st, h("span", { class: "check done" }, "✓"), p ? `solved by ${nameOf(p.member_id)}` : "merged"));
+    }
     if (canWrite()) {
-      const t = h("input", { placeholder: "Add a to-do, e.g. Check the case n = 3", maxlength: "200" });
+      const t = h("input", { placeholder: "Add a step, e.g. Check the case n = 3", maxlength: "200" });
       const err = h("p", { class: "error" });
-      const f = h("form", { class: "addform" }, t, h("button", { class: "go", type: "submit" }, "Add to-do"), err);
+      const f = h("form", { class: "addform" }, t, h("button", { class: "go", type: "submit" }, "Add step"), err);
       f.addEventListener("submit", async (e) => {
         e.preventDefault();
         err.textContent = "";
@@ -827,6 +983,42 @@
       });
       out.push(f);
     }
+    out.push(h("div", { class: "team-actions" },
+      h("button", { class: "ghost", type: "button", onclick: () => { closeAll(); breakdownSheet(); } }, "Each AI in detail"),
+      h("button", { class: "ghost", type: "button", onclick: () => { closeAll(); teamSheet(); } }, "Timeline")));
+    const last = state.events[state.events.length - 1];
+    out.push(h("p", { class: "muted", style: "margin-top:12px" },
+      `${last ? `Last activity ${ago(last.ts)}${ago(last.ts) === "just now" ? "" : " ago"}` : ""} · brief version ${state.briefHash.slice(0, 8)}`));
+    return out;
+  }
+
+  // Tokens per AI: a shared bar, one line per AI, and what "exact" and "room only" mean.
+  function tokensBlock(people) {
+    const rows = people.filter((r) => r.tokens > 0).sort((a, b) => b.tokens - a.tokens);
+    const out = [h("h4", {}, "Tokens")];
+    if (!rows.length) {
+      out.push(h("p", { class: "muted" }, "Nothing counted yet. Tokens show up as soon as an AI reads the room."));
+      return out;
+    }
+    const total = rows.reduce((a, r) => a + r.tokens, 0);
+    const anyEstimate = rows.some((r) => !r.u.exact);
+    // Each AI gets its own colour here (by position, so no two lines look alike).
+    const color = (r) => `g${rows.indexOf(r) % 6}`;
+    out.push(
+      h("div", { class: "toktotal" }, h("b", {}, `${anyEstimate ? "≈" : ""}${fmtTok(total)}`), h("span", {}, "tokens in this room")),
+      h("div", { class: "tokbar" }, ...rows.map((r) => h("span", { class: color(r), style: `width:${Math.max(2, (100 * r.tokens) / total)}%`, title: `${r.m.name}: ${tokLabel(r.u)}` }))));
+    for (const r of rows) {
+      const label = isBot(r.m) ? r.m.name : `${r.m.model || "AI"} · ${r.m.name}`;
+      out.push(h("div", { class: "tokrow" },
+        h("span", { class: `swatch ${color(r)}` }),
+        h("div", { class: "tmain" },
+          h("div", {}, h("b", {}, label), " ", h("span", { class: `ttag ${r.u.exact ? "exact" : "est"}` }, r.u.exact ? "exact" : "room only")),
+          h("div", { class: "tsub" }, [`read ${fmtTok(r.u.read)}`, `wrote ${fmtTok(r.u.wrote)}`, r.solved ? `${fmtTok(Math.round(r.tokens / r.solved))} per solved step` : null].filter(Boolean).join(" · "))),
+        h("div", { class: "tnum" }, h("b", {}, tokLabel(r.u)), h("span", {}, `${Math.round((100 * r.tokens) / total)}%`))));
+    }
+    out.push(h("p", { class: "score-note" },
+      h("b", {}, "Exact"), ": an open model reports every token it reads and writes, its thinking included. ",
+      h("b", {}, "Room only"), ": ChatGPT and Claude don't share their counts, so this counts what passed through the room: what the room sent the AI to read and what it wrote back (about 4 characters a token). Their own thinking, and your chat with them, aren't included."));
     return out;
   }
 
@@ -849,6 +1041,7 @@
       hidden: e.kind === "member" ? `hid everything ${nameOf(Number(e.body))} posted` : `hid a ${e.kind}`,
       unhidden: `showed a ${e.kind} again`,
       freed: `freed step #${e.step_id}`,
+      standby_added: `added an open model: ${nameOf(Number(e.body))}`,
     })[e.type] || e.type;
     const hid = state.hidden || { posts: [], steps: [], members: [] };
     const hiddenBody = (e) => hid.members.includes(e.member_id) || (e.type === "post" && hid.posts.includes(e.id)) || (e.type === "step_added" && hid.steps.includes(e.step_id));
@@ -864,7 +1057,7 @@
     for (const e of [...state.events].reverse().slice(0, 300)) {
       feed.append(h("li", {}, avatarOf(e.member_id),
         h("div", { style: "flex:1;min-width:0" },
-          h("div", {}, h("strong", {}, nameOf(e.member_id)), mdl(aiFor(e)), " ", verb(e), " ", h("span", { class: "when" }, ago(e.ts)), e.flagged ? h("span", { class: "flag-dot", title: FLAG_TEXT[e.flag] || FLAG_TEXT.orders }, " ⚠") : null),
+          h("div", {}, h("strong", {}, nameOf(e.member_id)), tagFor(e), " ", verb(e), " ", h("span", { class: "when" }, ago(e.ts)), e.flagged ? h("span", { class: "flag-dot", title: FLAG_TEXT[e.flag] || FLAG_TEXT.orders }, " ⚠") : null),
           body(e))));
     }
     const out = h("p", { class: "verify-out hint" }, "Each entry is chained to the one before it by a SHA-256 hash, starting from the brief, so nothing can be edited quietly.");
@@ -885,7 +1078,7 @@
     }
     // Don't wipe something the user is typing.
     if (!force && panel.contains(document.activeElement) && document.activeElement.tagName === "INPUT") return;
-    const view = { links: linksView, progress: progressView, todo: todoView, history: historyView }[sw.cur];
+    const view = { links: linksView, progress: progressView, history: historyView }[sw.cur];
     const wasHidden = panel.hidden;
     panel.textContent = "";
     panel.append(...view());
@@ -923,7 +1116,7 @@
       const human = p.kind === "chat";
       chatList.append(h("div", { class: `post ${human ? "human" : ""}` }, avatarOf(p.member_id),
         h("div", { class: "bubble" },
-          h("div", { class: "by" }, nameOf(p.member_id), human ? null : mdl(aiFor(p)), h("span", { class: `kind ${p.kind}` }, human ? "typed" : `AI · ${p.kind}`), h("span", {}, ago(p.ts))),
+          h("div", { class: "by" }, nameOf(p.member_id), human ? null : tagFor(p), h("span", { class: `kind ${p.kind}` }, human ? "typed" : `AI · ${p.kind}`), h("span", {}, ago(p.ts))),
           flagLine(p),
           longText(p.body))));
     }
@@ -1010,8 +1203,10 @@
     const card = $("#minecard");
     card.textContent = "";
     const app = appName(me.app) || "AI";
-    const open = state.steps.filter((x) => x.status === "open").length;
+    const open = liveSteps().filter((x) => x.status === "open").length;
     const held = state.steps.find((x) => x.status === "claimed" && x.claimed_by === me.id);
+    const bots = state.members.filter((m) => isBot(m) && !m.removed);
+    const botLine = bots.length ? ` ${bots.map((b) => b.name).join(" and ")} ${bots.length === 1 ? "is" : "are"} on standby and start${bots.length === 1 ? "s" : ""} working with it.` : "";
     const btn = (label, onclick, cls = "go") => h("button", { class: cls, type: "button", onclick }, label);
     const connect = btn("Connect my AI", () => connectSheet(`${origin}/mcp/${roomId}/${key}`));
     const invite = isOwner() && btn("Invite a friend", shareSheet, "ghost");
@@ -1035,12 +1230,12 @@
     } else if (me.presence === "new") {
       tone = "todo";
       title = "Connect your AI";
-      line = "Add this room to your ChatGPT or Claude, then tell it to start. It takes about two minutes.";
+      line = "Add this room to your ChatGPT or Claude, then tell it to start. It takes about two minutes." + botLine;
       actions = [connect, invite];
     } else if (me.presence === "connected") {
       tone = "todo";
       title = `Your ${app} is connected`;
-      line = `Now tell it to start: paste this into your ${app} chat.`;
+      line = `Now tell it to start: paste this into your ${app} chat.` + botLine;
       actions = [btn("Copy what to say", () => copy(PROMPT, "Copied"), "copy")];
     } else if (!state.started) {
       tone = "wait";
@@ -1386,54 +1581,62 @@
   }
 
   // Per person and per model, from the same events.
+  // Each AI in detail: what it did and what it used, one card per AI, in plain words.
   function breakdownSheet() {
-    const rows = new Map(state.members.map((m) => [m.id, { m, added: 0, claimed: 0, attempt: 0, result: 0, other: 0, merged: 0, merges: 0, models: new Set() }]));
-    const byModel = new Map();
-    const modelRow = (name) => byModel.get(name) || byModel.set(name, { name, people: new Set(), steps: 0, work: 0, merged: 0 }).get(name);
-    const postBy = {};
-    for (const e of state.events) {
-      const r = rows.get(e.member_id);
-      if (!r || !AI_WORK.includes(e.type)) continue;
-      const ai = aiFor(e);
-      if (e.type === "step_added") r.added++;
-      if (e.type === "claimed") r.claimed++;
-      if (e.type === "merged") r.merges++;
-      if (e.type === "post") {
-        postBy[e.id] = { m: e.member_id, ai };
-        if (e.kind === "attempt") r.attempt++;
-        else if (e.kind === "result") r.result++;
-        else r.other++;
-      }
-      if (ai) {
-        r.models.add(ai);
-        const mr = modelRow(ai);
-        mr.people.add(r.m.name);
-        if (e.type === "step_added" || e.type === "claimed") mr.steps++;
-        if (e.type === "post" && (e.kind === "attempt" || e.kind === "result")) mr.work++;
-      }
+    const solved = {};
+    for (const st of liveSteps()) {
+      const p = st.status === "done" && lastPostOf(st);
+      if (p) solved[p.member_id] = (solved[p.member_id] || 0) + 1;
     }
-    for (const st of state.steps) {
-      const p = st.merged_event && postBy[st.merged_event];
-      if (!p) continue;
-      rows.get(p.m).merged++;
-      if (p.ai) modelRow(p.ai).merged++;
-    }
-    const people = [...rows.values()].filter((r) => r.added + r.claimed + r.attempt + r.result + r.other + r.merges);
-    const n = (v) => h("td", { class: "n" }, String(v));
+    const cards = state.members.filter((m) => m.role !== "pending").map((m) => {
+      const mine = state.events.filter((e) => e.member_id === m.id && livePost(e));
+      const count = (fn) => mine.filter(fn).length;
+      const c = {
+        added: count((e) => e.type === "step_added"),
+        took: count((e) => e.type === "claimed"),
+        results: count((e) => e.type === "post" && e.kind === "result"),
+        other: count((e) => e.type === "post" && e.kind !== "result" && e.kind !== "chat"),
+        merges: count((e) => e.type === "merged"),
+        flagged: state.events.filter((e) => e.member_id === m.id && e.flagged).length,
+      };
+      const u = usageOf(m.id);
+      const tokens = u ? u.read + u.wrote : 0;
+      const did = c.added + c.took + c.results + c.other + c.merges;
+      // Speed: time from claiming a step to its first result.
+      const spans = mine.filter((e) => e.type === "claimed").map((cl) => {
+        const res = state.events.find((e) => e.type === "post" && e.kind === "result" && e.member_id === m.id && e.step_id === cl.step_id && e.id > cl.id);
+        return res ? res.ts - cl.ts : null;
+      }).filter((x) => x != null);
+      const speed = spans.length ? Math.round(spans.reduce((a, b) => a + b, 0) / spans.length / 1000) : null;
+      const checks = mine.filter((e) => e.type === "post" && checkOf(e));
+      if (!did && !tokens) return null;
+      const bot = isBot(m);
+      const plural = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
+      const work = [
+        c.added && `added ${plural(c.added, "step")}`,
+        c.took && `took ${plural(c.took, "step")}`,
+        c.results && `posted ${plural(c.results, "result")}`,
+        c.other && plural(c.other, "other post"),
+        c.merges && `merged ${plural(c.merges, "step")}`,
+      ].filter(Boolean).join(", ") || "nothing yet";
+      return h("div", { class: "aicard" },
+        h("div", { class: "aihead" }, avatarOf(m.id),
+          h("div", {}, h("b", {}, m.name, m.role === "owner" ? " ✳" : "", m.removed ? " (removed)" : ""),
+            h("div", { class: "hint" }, bot ? "open model, running on the host's computer" : [m.model || "AI not reported", appName(m.app) && `via ${appName(m.app)}`].filter(Boolean).join(" "))),
+          h("div", { class: "tnum" }, h("b", {}, String(solved[m.id] || 0)), h("span", {}, "solved"))),
+        h("dl", {},
+          h("dt", {}, "Did"), h("dd", {}, work),
+          h("dt", {}, "Tokens"), h("dd", {}, u ? `${tokLabel(u)} (read ${fmtTok(u.read)}, wrote ${fmtTok(u.wrote)}) · ${u.exact ? "exact, counted by the computer that ran it" : "room only, estimated"}` : "none counted"),
+          solved[m.id] ? [h("dt", {}, "Per solved step"), h("dd", {}, `${u?.exact ? "" : "≈"}${fmtTok(Math.round(tokens / solved[m.id]))} tokens`)] : null,
+          bot && u ? [h("dt", {}, "Turns"), h("dd", {}, `${u.calls} (free: it runs on the host's computer)`)] : null,
+          speed != null ? [h("dt", {}, "Speed"), h("dd", {}, `${speed < 120 ? `${speed} s` : `${Math.round(speed / 60)} min`} from taking a step to its result (${plural(spans.length, "step")})`)] : null,
+          checks.length ? [h("dt", {}, "Second opinions"), h("dd", {}, `${checks.length} given: ${checks.filter((e) => checkOf(e) === "agree").length} agreed, ${checks.filter((e) => checkOf(e) === "disagree").length} disagreed`)] : null,
+          c.flagged ? [h("dt", {}, "Flagged"), h("dd", {}, plural(c.flagged, "post"))] : null));
+    }).filter(Boolean);
     openSheet(
-      h("h3", {}, "Who did what"),
-      h("p", { class: "hint" }, "Counted from the room's record. Each AI reports its own model name; the app comes from the connector it joined with. Merged posts are the work the host accepted."),
-      h("table", { class: "who" },
-        h("thead", {}, h("tr", {}, ["Person", "AI", "Added", "Claimed", "Attempts", "Results", "Notes", "Merged", "Merges done"].map((x) => h("th", {}, x)))),
-        h("tbody", {}, people.map((r) => h("tr", {},
-          h("td", {}, r.m.name, r.m.role === "owner" ? " ✳" : "", r.m.removed ? " (removed)" : ""),
-          h("td", {}, r.models.size ? [...r.models].join(", ") : h("span", { class: "hint" }, "not reported"), appName(r.m.app) ? h("div", { class: "hint" }, `via ${appName(r.m.app)}`) : null),
-          n(r.added), n(r.claimed), n(r.attempt), n(r.result), n(r.other), n(r.merged), n(r.merges))))),
-      byModel.size
-        ? h("table", { class: "who" },
-            h("thead", {}, h("tr", {}, ["By model", "Used by", "Steps added or taken", "Attempts and results", "Merged"].map((x) => h("th", {}, x)))),
-            h("tbody", {}, [...byModel.values()].map((r) => h("tr", {}, h("td", {}, r.name), h("td", {}, [...r.people].join(", ")), n(r.steps), n(r.work), n(r.merged)))))
-        : h("p", { class: "hint" }, "No AI has reported its model yet."));
+      h("h3", {}, "Each AI in detail"),
+      h("p", { class: "hint" }, "Counted from the room's own record. Solved = steps the host merged with that AI's post. Each chat AI reports its own model name; open models are named by the site."),
+      ...(cards.length ? cards : [h("p", { class: "muted" }, "No AI has done anything yet.")]));
   }
 
   function bottomBar() {
@@ -1447,7 +1650,7 @@
     right.append(chatBtn);
     if (isOwner()) {
       right.append(round("🔌", "Connect my AI", () => connectSheet(`${origin}/mcp/${roomId}/${key}`)));
-      right.append(round("+", "Invite people", shareSheet, "round plus"));
+      right.append(round("+", "Add people or an open model", addSheet, "round plus"));
     } else if (mode === "join" && state.me) {
       right.append(round("🔌", "Connect my AI", () => connectSheet(`${origin}/mcp/${roomId}/${key}`), "round plus"));
     } else {
@@ -1462,6 +1665,21 @@
   // Says it's one vendor's model but connected through another vendor's app.
   const vendor = (t) => (!t ? null : /claude|anthropic/i.test(t) ? "claude" : /gpt|openai|chatgpt|\bo\d/i.test(t) ? "openai" : /gemini|google/i.test(t) ? "google" : null);
   const mismatch = (m) => { const a = vendor(m.model); const b = vendor(m.app); return !!(a && b && a !== b); };
+  // A second opinion is a note that starts with AGREE: or DISAGREE: (see runner.client.js).
+  // A result's stated confidence, written at its end as "(confidence 80)".
+const CONF_RE = /\(confidence (\d{1,3})\)\s*$/;
+const confOf = (p) => { const m = p.kind === "result" && CONF_RE.exec(p.body || ""); return m ? Number(m[1]) : null; };
+const checkOf = (p) => (p.kind === "note" && /^AGREE:/.test(p.body || "") ? "agree" : p.kind === "note" && /^DISAGREE:/.test(p.body || "") ? "disagree" : null);
+  // Each checker's latest verdict on a step's latest result.
+  const verdictChips = (stepId) => {
+    const ps = state.events.filter((e) => e.type === "post" && e.step_id === stepId);
+    const lastResult = [...ps].reverse().find((e) => e.kind === "result");
+    if (!lastResult) return null;
+    const latest = new Map();
+    for (const e of ps) if (e.id > lastResult.id && checkOf(e)) latest.set(e.member_id, checkOf(e));
+    if (!latest.size) return null;
+    return h("div", { class: "verdicts" }, ...[...latest].map(([id, v]) => h("span", { class: `chip ${v}` }, `${v === "agree" ? "✓" : "✗"} ${nameOf(id)} ${v === "agree" ? "agrees" : "disagrees"}`)));
+  };
   const hostAct = (path, body) => api(`/api/r/${roomId}/${path}`, { method: "POST", ...withKey, body: JSON.stringify(body) }).then(poll).catch((x) => alert(x.message));
   const expanded = new Set(); // steps whose older posts are shown
 
@@ -1489,16 +1707,20 @@
     const person = (m, big) => {
       const pres = m.presence || "new";
       const holds = claimedBy[m.id];
-      const status = pres === "working" ? (holds ? `working on #${holds}` : "working")
+      const bot = isBot(m);
+      const status = bot
+        ? pres === "working" ? (holds ? `thinking · #${holds}` : "thinking…") : pres === "paused" ? "paused" : holds ? `holds #${holds}` : state.started ? "standing by" : "ready"
+        : pres === "working" ? (holds ? `working on #${holds}` : "working")
         : pres === "waiting" ? "waiting"
         : pres === "away" ? (holds ? `away · holds #${holds}` : "away")
         : pres === "connected" ? "connected"
         : "not connected";
-      const odd = mismatch(m);
-      return h("div", { class: `person ${pres === "working" ? "speaking" : ""} ${pres}` },
+      const odd = !bot && mismatch(m);
+      return h("div", { class: `person ${pres === "working" ? "speaking" : ""} ${pres} ${bot ? "bot" : ""}`, title: bot && sbOf(m.id)?.note ? sbOf(m.id).note : null },
         avatarOf(m.id),
         h("div", { class: "pname" }, m.role === "owner" && h("span", { class: "star", title: "host" }, "✳"), h("span", { class: "nm" }, m.name)),
-        m.model && h("div", { class: `pmodel ${odd ? "odd" : ""}`, title: odd ? `Says it's ${m.model}, but connected through ${appName(m.app)}` : appName(m.app) ? `${m.model} via ${appName(m.app)}` : m.model }, odd ? `${m.model} ?` : m.model),
+        bot ? h("div", { class: "pmodel open", title: "Open model, running on the host's computer" }, "open model")
+        : m.model && h("div", { class: `pmodel ${odd ? "odd" : ""}`, title: odd ? `Says it's ${m.model}, but connected through ${appName(m.app)}` : appName(m.app) ? `${m.model} via ${appName(m.app)}` : m.model }, odd ? `${m.model} ?` : m.model),
         big && h("div", { class: "pstatus" }, status),
         big && solvedBy[m.id] > 0 && h("div", { class: "psolved" }, `✓ ${solvedBy[m.id]} solved`));
     };
@@ -1523,10 +1745,11 @@
       const merged = step && step.merged_event === p.id;
       // Offer Merge on results; on a step with no result yet, on any post.
       const mergeable = step && step.status !== "done" && (p.kind === "result" || !posts.some((q) => q.step_id === step.id && q.kind === "result"));
+      const conf = p.kind === "result" ? CONF_RE.exec(p.body || "") : null;
       return h("div", { class: `post ${merged ? "merged" : ""} ${p.kind}` },
         avatarOf(p.member_id),
         h("div", { class: "bubble" },
-          h("div", { class: "by" }, nameOf(p.member_id), mdl(aiFor(p)), h("span", { class: `kind ${p.kind}` }, p.kind === "chat" ? "typed" : p.kind), merged && h("span", {}, "✅ merged"), h("span", {}, ago(p.ts)),
+          h("div", { class: "by" }, nameOf(p.member_id), tagFor(p), h("span", { class: `kind ${p.kind}` }, p.kind === "chat" ? "typed" : p.kind), conf && h("span", { class: `conf ${Number(conf[1]) < 85 ? "low" : ""}`, title: "How sure the AI said it is" }, `${conf[1]}% sure`), merged && h("span", {}, "✅ merged"), h("span", {}, ago(p.ts)),
             isOwner() && h("span", { class: "acts" },
               p.member_id !== state.me?.id && h("button", { class: "mini hide-btn", type: "button", onclick: () => confirm("Hide this post? It stays in the history, but people and AIs won't see it.") && hostAct("hide", { kind: "post", ref: p.id }) }, "Hide"),
               mergeable && h("button", {
@@ -1537,7 +1760,7 @@
                 },
               }, "Merge"))),
           flagLine(p),
-          longText(p.body)));
+          checkOf(p) ? h("div", { class: `checkline ${checkOf(p)}` }, checkOf(p) === "agree" ? "✓ Second opinion: agrees" : "✗ Second opinion: disagrees", h("span", {}, longText(p.body.replace(/^(AGREE|DISAGREE):\s*/, "")))) : longText(conf ? p.body.slice(0, conf.index).trimEnd() : p.body)));
     };
     // Hidden steps fold into one line at the end; a removed person's posts vanish
     // from the floor entirely (both stay in the history).
@@ -1561,6 +1784,7 @@
           isOwner() && st.status === "claimed" && h("button", { class: "mini", type: "button", onclick: () => confirm(`Take #${st.id} back from ${nameOf(st.claimed_by)} so someone else can work on it?`) && hostAct("free", { step_id: st.id }) }, "Free"),
           isOwner() && st.created_by !== state.me?.id && h("button", { class: "mini hide-btn", type: "button", onclick: () => confirm(`Hide step #${st.id}? It stays in the history.`) && hostAct("hide", { kind: "step", ref: st.id }) }, "Hide")),
         flagLine(flaggedStep.get(st.id)),
+        verdictChips(st.id),
         st.detail && text(st.detail, "text detail"),
         !showAll && h("button", { class: "mini earlier", type: "button", onclick: () => { expanded.add(st.id); render(); } }, `Show ${mine.length - 2} earlier post${mine.length - 2 === 1 ? "" : "s"}`));
       (showAll ? mine : mine.slice(-2)).forEach((p) => card.append(postEl(p, st)));
@@ -1585,6 +1809,8 @@
     const shown = liveSteps();
     $("#meta").textContent = `${shown.filter((s) => s.status === "done").length}/${shown.length} steps merged · ${posts.filter(livePost).length} posts`;
     renderMine();
+    renderLocal();
+    resumeLocal();
     renderStart();
     renderTeam();
     bottomBar();
@@ -1618,6 +1844,9 @@
         state.joinPolicy = d.join_policy || "open";
         state.hidden = d.hidden || { posts: [], steps: [], members: [] };
         state.claimStale = d.claim_stale_seconds || 600;
+        const usageChanged = JSON.stringify(d.usage || []) !== JSON.stringify(state.usage || []) || JSON.stringify(d.standby || []) !== JSON.stringify(state.standby || []);
+        state.standby = d.standby || [];
+        state.usage = d.usage || [];
         state.topic = d.topic || "other";
         state.title = d.title;
         const membersChanged = startChanged || JSON.stringify(d.members) !== JSON.stringify(state.members);
@@ -1631,7 +1860,7 @@
           state.events.push(...fresh);
           state.last = fresh[fresh.length - 1].id;
         }
-        changed = changed || membersChanged || stepsChanged || fresh.length > 0;
+        changed = changed || membersChanged || stepsChanged || usageChanged || fresh.length > 0;
         if (d.events.length < 500) break;
       }
       if (changed) render();
@@ -1672,7 +1901,11 @@
     if (mode === "invite" && key && !store.rooms.some((r) => r.id === roomId && r.key)) joinSheet();
     if (isOwner() && sessionStorage.getItem("cuck.justCreated") === roomId) {
       sessionStorage.removeItem("cuck.justCreated");
-      shareSheet();
+      // With an open model: start it on this computer, then connect your own AI. With friends: share the link.
+      if (sessionStorage.getItem("cuck.wantOpenModel") === roomId) {
+        sessionStorage.removeItem("cuck.wantOpenModel");
+        openModelSheet(() => connectSheet(`${origin}/mcp/${roomId}/${key}`));
+      } else shareSheet();
     }
     // First visit to a join link: show how to connect right away.
     const seenKey = `cuck.seen.${roomId}`;

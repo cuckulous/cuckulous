@@ -110,6 +110,18 @@ export class Room extends DurableObject {
     } catch {
       // already there
     }
+    // Which provider and model actually answered for an open model, and whether
+    // it can give second opinions right now (the device reports both).
+    for (const col of ["status TEXT", "status_kind TEXT", "status_at INTEGER", "provider TEXT", "served_model TEXT"]) {
+      try {
+        this.sql.exec(`ALTER TABLE standby ADD COLUMN ${col}`);
+      } catch {
+        // already there
+      }
+    }
+    this.sql.exec(
+      "CREATE TABLE IF NOT EXISTS seat_calls(member_id INTEGER, provider TEXT, model TEXT, calls INTEGER DEFAULT 0, in_tokens INTEGER DEFAULT 0, out_tokens INTEGER DEFAULT 0, cost_micros INTEGER DEFAULT 0, fallback_calls INTEGER DEFAULT 0, fingerprint TEXT, last_at INTEGER, PRIMARY KEY(member_id, provider, model))",
+    );
     // Rooms created before these columns existed get them, plus a hash backfill.
     for (const [table, col] of [["events", "model"], ["events", "prev_hash"], ["events", "hash"], ["members", "app"], ["members", "model"], ["members", "icon"], ["members", "kind"]]) {
       try {
@@ -824,9 +836,13 @@ export class Room extends DurableObject {
       events,
       last_event_id: last,
       standby: this.sql
-        .exec("SELECT member_id, model_id, turns, note, paused_until, runs_on FROM standby")
+        .exec("SELECT member_id, model_id, turns, note, paused_until, runs_on, status, status_kind, status_at, provider, served_model FROM standby")
         .toArray()
         .map((r) => ({ ...r, maker: "your computer" })),
+      // For each open model: which provider and model answered, how often, and the cost.
+      seat_calls: this.sql
+        .exec("SELECT member_id, provider, model, calls, in_tokens, out_tokens, cost_micros, fallback_calls, fingerprint, last_at FROM seat_calls ORDER BY member_id, last_at")
+        .toArray(),
       // Tokens per member. Exact when the model reported them; otherwise an
       // estimate from what passed through the room (about 4 characters a token).
       usage: this.sql.exec("SELECT * FROM usage").toArray().map((u) => ({
@@ -866,6 +882,36 @@ export class Room extends DurableObject {
     const n = (v, max) => Math.max(0, Math.min(max, Math.round(Number(v) || 0)));
     this.addUsage(m.id, { calls: n(d.calls, 10), in_tokens: n(d.in_tokens, 200_000), out_tokens: n(d.out_tokens, 50_000), exact: true });
     this.sql.exec("UPDATE standby SET turns = turns + ? WHERE member_id = ?", n(d.calls, 10), m.id);
+    // Provenance: which provider and model produced this answer, and what it cost.
+    const provider = /^[a-z0-9_-]{1,20}$/.test(String(d.provider || "")) ? d.provider : null;
+    const model = cleanLabel(String(d.model || ""));
+    if (provider && model) {
+      const cost = Math.max(0, Math.min(10_000_000, Math.round((Number(d.cost_usd) || 0) * 1e6)));
+      const fp = d.fingerprint ? String(d.fingerprint).replace(/[^A-Za-z0-9:_.-]/g, "").slice(0, 80) : null;
+      this.sql.exec(
+        `INSERT INTO seat_calls(member_id, provider, model, calls, in_tokens, out_tokens, cost_micros, fallback_calls, fingerprint, last_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(member_id, provider, model) DO UPDATE SET calls = calls + excluded.calls, in_tokens = in_tokens + excluded.in_tokens, out_tokens = out_tokens + excluded.out_tokens,
+         cost_micros = cost_micros + excluded.cost_micros, fallback_calls = fallback_calls + excluded.fallback_calls, fingerprint = COALESCE(excluded.fingerprint, fingerprint), last_at = excluded.last_at`,
+        m.id, provider, model, n(d.calls, 10), n(d.in_tokens, 200_000), n(d.out_tokens, 50_000), cost, d.fallback ? 1 : 0, fp, Date.now(),
+      );
+      this.sql.exec("UPDATE standby SET provider = ?, served_model = ? WHERE member_id = ?", provider, model, m.id);
+    }
+    return { ok: true };
+  }
+
+  // An open model says whether it can give second opinions right now. When it
+  // can't (every provider failed, out of budget), the page says so instead of
+  // leaving results looking checked.
+  async seatStatus(keyHash, d) {
+    const m = this.member(keyHash);
+    if (!m) return err("This key is not a member of the room.");
+    if (m.kind !== "standby") return err("Only an open model reports its status.");
+    const state = ["ok", "unavailable", "stopped"].includes(d.state) ? d.state : null;
+    if (!state) return err("state is ok, unavailable or stopped.");
+    const kind = /^[a-z_]{1,24}$/.test(String(d.kind || "")) ? d.kind : null;
+    const note = String(d.note || "").replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, 300) || null;
+    this.sql.exec("UPDATE standby SET status = ?, status_kind = ?, status_at = ?, note = ? WHERE member_id = ?", state, state === "ok" ? null : kind, Date.now(), state === "ok" ? null : note, m.id);
+    await this.publish();
     return { ok: true };
   }
 

@@ -79,8 +79,15 @@
     { name: "Ollama", endpoint: "http://localhost:11434/v1" },
     { name: "LM Studio", endpoint: "http://localhost:1234/v1" },
   ];
-  let runnerMod = null;
+  let runnerMod = null, routerMod = null;
   const loadRunner = async () => (runnerMod ??= await import("/runner.js"));
+  const loadRouter = async () => (routerMod ??= await import("/router.js"));
+  // Backup providers for the open model, with their keys and a spending limit.
+  // Kept in this browser only: the site never sees a key.
+  const provStore = "cuck.providers";
+  const loadProv = () => { try { return { backups: [], maxUSD: 0, ...JSON.parse(localStorage.getItem(provStore) || "{}") }; } catch { return { backups: [], maxUSD: 0 }; } };
+  const saveProv = (p) => localStorage.setItem(provStore, JSON.stringify(p));
+  const catalogKey = (m) => (/gpt-oss[:_-]?120b/i.test(m) ? "gpt-oss-120b" : /gpt-oss[:_-]?20b/i.test(m) ? "gpt-oss-20b" : null);
   // The first local runtime that answers, with its models, or null.
   const findLocal = async () => {
     const r = await loadRunner();
@@ -400,6 +407,17 @@
   // Open models on standby: each one's state in this room.
   const sbOf = (id) => (state.standby || []).find((x) => x.member_id === id) || null;
   const isBot = (m) => m?.kind === "standby";
+  // Where an open model's answers came from, as its device reported them.
+  const PROVIDER_NAMES = { ollama: "Ollama", lmstudio: "LM Studio", groq: "Groq", openrouter: "OpenRouter", cerebras: "Cerebras", together: "Together", fireworks: "Fireworks", deepinfra: "DeepInfra", huggingface: "Hugging Face", custom: "the host's server" };
+  const LOCAL_PROVIDERS = ["ollama", "lmstudio"];
+  const DOWN_TEXT = { outage: "its providers are down", rate_limited: "rate-limited", no_credits: "out of credits", model_unavailable: "the model isn't offered", auth: "a key is missing or refused", budget: "the spending limit is reached", substituted: "a provider ran a different model", unverified: "a provider didn't say which model ran", empty: "empty replies", bad_request: "requests refused", unavailable: "no provider answered", error: "model error" };
+  const seatDown = (sb) => !!sb && ["unavailable", "stopped"].includes(sb.status);
+  const shortM = (m) => String(m || "").replace(/^(accounts\/[^/]+\/models\/|@cf\/)/, "").replace(/^[a-z0-9-]+\//i, "");
+  const whereOf = (sb) => !sb?.provider ? "open model on the host's computer"
+    : LOCAL_PROVIDERS.includes(sb.provider) ? `${shortM(sb.served_model)} via ${PROVIDER_NAMES[sb.provider]}, on the host's computer`
+    : `${shortM(sb.served_model)} via ${PROVIDER_NAMES[sb.provider] || sb.provider}, on the host's key`;
+  const callsOf = (id) => (state.seat_calls || []).filter((c) => c.member_id === id);
+  const usd = (micros) => (micros ? `$${(micros / 1e6).toFixed(micros < 10_000 ? 4 : 2)}` : "free");
   const usageOf = (id) => (state.usage || []).find((u) => u.member_id === id) || null;
   const tokLabel = (u) => (u ? `${u.exact ? "" : "≈"}${fmtTok(u.read + u.wrote)}` : "0");
 
@@ -507,6 +525,53 @@
   let local = null; // the open model this tab is running: { name, model, endpoint, key, id, status, stop }
   const codeLine = (text) => h("span", { class: "codeline" }, h("code", {}, text), h("button", { class: "mini", type: "button", onclick: () => copy(text) }, "Copy"));
 
+  // Backup providers: used in order when the model on this computer can't answer
+  // (or instead of it). Each needs the host's own key; cloud ones need a price,
+  // and nothing is spent past the limit.
+  async function providersEditor(modelName) {
+    const R = await loadRouter();
+    const prov = loadProv();
+    const ck = catalogKey(modelName);
+    const box = h("div", { class: "provs" });
+    const clouds = Object.entries(R.PROVIDERS).filter(([id, p]) => !p.local && p.browser);
+    const health = h("div", { class: "hint" });
+    const draw = () => {
+      box.textContent = "";
+      prov.backups.forEach((b, i) => {
+        const set = (k) => (e) => { b[k] = e.target.value; saveProv(prov); };
+        const provSel = h("select", { onchange: (e) => {
+          b.provider = e.target.value;
+          const d = ck && R.CATALOG[ck].routes[b.provider];
+          b.model = d?.model || ""; b.priceIn = d?.price ? String(d.price.in) : ""; b.priceOut = d?.price ? String(d.price.out) : "";
+          saveProv(prov); draw();
+        } }, ...clouds.map(([id, p]) => h("option", { value: id, selected: id === b.provider ? "" : null }, p.name)));
+        box.append(h("div", { class: "provrow" },
+          h("span", { class: "n" }, `${i + 1}.`), provSel,
+          h("input", { value: b.model || "", placeholder: "model id", oninput: set("model"), "aria-label": "Model id" }),
+          h("input", { value: b.key || "", type: "password", placeholder: "API key", autocomplete: "off", oninput: set("key"), "aria-label": "API key" }),
+          h("input", { value: b.priceIn ?? "", type: "number", step: "0.01", min: "0", placeholder: "$ in", title: "USD per million input tokens", oninput: set("priceIn"), "aria-label": "Price per million input tokens" }),
+          h("input", { value: b.priceOut ?? "", type: "number", step: "0.01", min: "0", placeholder: "$ out", title: "USD per million output tokens", oninput: set("priceOut"), "aria-label": "Price per million output tokens" }),
+          h("button", { class: "mini x", type: "button", "aria-label": "Remove", onclick: () => { prov.backups.splice(i, 1); saveProv(prov); draw(); } }, "✕")));
+      });
+      const first = clouds[0][0], d = ck && R.CATALOG[ck].routes[first];
+      box.append(
+        h("div", { class: "row" },
+          h("button", { class: "ghost", type: "button", onclick: () => { prov.backups.push({ provider: first, model: d?.model || "", key: "", priceIn: d?.price ? String(d.price.in) : "", priceOut: d?.price ? String(d.price.out) : "" }); saveProv(prov); draw(); } }, "+ Add a backup provider"),
+          h("label", { class: "inline" }, "Spending limit $", h("input", { type: "number", step: "0.5", min: "0", value: String(prov.maxUSD ?? 0), style: "width:5em", oninput: (e) => { prov.maxUSD = Number(e.target.value) || 0; saveProv(prov); } })),
+          prov.backups.length ? h("button", { class: "ghost", type: "button", onclick: async () => {
+            health.textContent = "Checking…";
+            const routes = prov.backups.filter((b) => b.model).map((b) => ({ provider: b.provider, model: b.model }));
+            const keys = Object.fromEntries(prov.backups.filter((b) => b.key).map((b) => [b.provider, b.key]));
+            const res = await R.createRouter({ routes, keys }).health().catch((x) => [{ ok: false, kind: x.message }]);
+            health.textContent = res.map((x) => `${R.PROVIDERS[x.provider]?.name || "?"}: ${x.ok ? `ready (${x.ms} ms)` : DOWN_TEXT[x.kind] || x.kind}`).join(" · ");
+          } }, "Check them") : null),
+        health,
+        h("p", { class: "hint" }, `Keys stay in this browser and go only to the provider. Prices are USD per million tokens (list prices on ${R.PRICES_AS_OF}; check yours). A provider with no price isn't used, and nothing is spent past the limit. Every answer shows which model and provider gave it.`));
+    };
+    draw();
+    return box;
+  }
+
   async function openModelSheet(after = null) {
     const box = h("div", {}, h("p", { class: "hint" }, "Looking for Ollama or LM Studio on this computer…"));
     const close = openSheet(h("h3", {}, "An open model on this computer"), box);
@@ -520,6 +585,32 @@
           h("li", {}, "Download a model. In Terminal: ", codeLine("ollama pull gpt-oss:20b"), h("span", { class: "hint" }, " About 14 GB; needs 16 GB of memory.")),
           h("li", {}, "Let this page talk to it: ", codeLine(`launchctl setenv OLLAMA_ORIGINS "${origin}"`), h("span", { class: "hint" }, " then quit and reopen Ollama. (LM Studio: Developer, turn on CORS, Start server.)"))),
         h("button", { class: "go", type: "button", onclick: () => { close(); openModelSheet(after); } }, "Look again"));
+      // No computer to run it on: a cloud provider can run the same open model, on the host's own key.
+      const cloudModel = h("select", {}, h("option", { value: "gpt-oss-20b" }, "gpt-oss-20b"), h("option", { value: "gpt-oss-120b" }, "gpt-oss-120b"));
+      const edit = h("div", {});
+      const drawEdit = async () => { edit.textContent = ""; edit.append(await providersEditor(cloudModel.value)); };
+      cloudModel.onchange = drawEdit;
+      await drawEdit();
+      const err2 = h("p", { class: "error" });
+      box.append(h("details", { class: "cloudalt" }, h("summary", {}, "Or run it through a cloud provider instead"),
+        h("label", {}, "Model", cloudModel), edit,
+        h("button", { class: "go", type: "button", onclick: async (e) => {
+          const prov = loadProv();
+          const usable = prov.backups.filter((b) => b.key && b.model);
+          if (!usable.length) { err2.textContent = "Add a provider with its key first."; return; }
+          if (!(Number(prov.maxUSD) > 0)) { err2.textContent = "Set a spending limit above $0: cloud providers charge per token."; return; }
+          if (!usable.some((b) => b.priceIn !== "" && b.priceOut !== "" && b.priceIn != null && b.priceOut != null)) { err2.textContent = "Give each provider its price per million tokens, so the limit can be kept."; return; }
+          e.target.disabled = true;
+          try {
+            const r = await api(`/api/r/${roomId}/standby`, { method: "POST", ...withKey, body: JSON.stringify({ model: cloudModel.value }) });
+            const seat = { id: r.id, name: r.name, model: cloudModel.value, endpoint: null, key: r.member_key };
+            localStorage.setItem(seatKey, JSON.stringify(seat));
+            close();
+            await startLocal(seat);
+            await poll();
+            if (after) after();
+          } catch (x) { err2.textContent = x.message; e.target.disabled = false; }
+        } }, "Start it"), err2));
       return;
     }
     const pick = found.models.find((m) => /gpt-oss/.test(m)) || found.models[0];
@@ -529,6 +620,7 @@
       h("p", {}, `Found ${found.name} with ${found.models.length} model${found.models.length === 1 ? "" : "s"}.`),
       h("label", {}, "Model", sel),
       h("p", { class: "hint" }, "It joins as a teammate. While your own AI is working, it checks each result as an independent second opinion (agree or disagree). When no one else's AI is around, it works on steps itself. Keep this tab open while it runs; its tokens are counted exactly."),
+      h("details", { class: "cloudalt" }, h("summary", {}, "Backup providers (optional)"), await providersEditor(pick)),
       h("button", {
         class: "go", type: "button",
         onclick: async (e) => {
@@ -536,7 +628,7 @@
           err.textContent = "";
           try {
             const r = await api(`/api/r/${roomId}/standby`, { method: "POST", ...withKey, body: JSON.stringify({ model: sel.value }) });
-            const seat = { id: r.id, name: r.name, model: sel.value, endpoint: found.endpoint, key: r.member_key };
+            const seat = { id: r.id, name: r.name, model: sel.value, endpoint: found.endpoint, provider: found.name === "LM Studio" ? "lmstudio" : "ollama", key: r.member_key };
             localStorage.setItem(seatKey, JSON.stringify(seat));
             close();
             toast(`${r.name} joined from this computer`);
@@ -559,9 +651,28 @@
     let stopped = false;
     local = { ...seat, status: { state: "starting" }, stop: () => { stopped = true; local = null; localStorage.removeItem(seatKey); renderLocal(); } };
     renderLocal();
+    // The model on this computer first, then the backups, through one router.
+    const R = await loadRouter();
+    const prov = loadProv();
+    const routes = [];
+    if (seat.endpoint) routes.push({ provider: seat.provider || (/:1234\b/.test(seat.endpoint) ? "lmstudio" : "ollama"), model: seat.model, base: seat.endpoint, price: { in: 0, out: 0 } });
+    for (const b of prov.backups) {
+      if (!b.provider || !b.model || !b.key) continue;
+      const priced = b.priceIn !== "" && b.priceOut !== "" && b.priceIn != null && b.priceOut != null;
+      routes.push({ provider: b.provider, model: b.model, ...(priced ? { price: { in: Number(b.priceIn), out: Number(b.priceOut) } } : {}) });
+    }
+    const keys = Object.fromEntries(prov.backups.filter((b) => b.key).map((b) => [b.provider, b.key]));
+    // No usable route (say, a cloud-only seat whose key was removed): say so, don't crash.
+    if (!routes.length) {
+      local.status = { state: "error", error: "no model to run: start Ollama or add a backup provider with its key" };
+      renderLocal();
+      return;
+    }
+    const router = R.createRouter({ routes, keys, limits: { maxUSD: Number(prov.maxUSD) || 0 } });
+    local.router = router;
     r.runSeat({
       base: origin, roomId, key: seat.key,
-      model: r.chatModel({ endpoint: seat.endpoint, model: seat.model, name: seat.name }),
+      model: router.asModel({ name: seat.name }),
       shouldStop: () => stopped, idleMs: 6 * 60 * 60_000,
       onStatus: (st) => { if (local) { local.status = st; renderLocal(); } },
     }).then(() => { if (local && !stopped) { local.status = { state: "stopped" }; renderLocal(); } })
@@ -587,11 +698,11 @@
     const doing = s.state === "thinking" ? (s.role === "checker" ? "checking a result…" : "thinking…")
       : s.state === "waiting" ? (s.role === "checker" ? "waiting for results to check" : "waiting for news")
       : s.state === "did" ? (s.ok ? s.summary.replace(/^check #(\d+): (\w+)/, (_, n, v) => `${v === "agree" ? "agreed" : "disagreed"} with #${n}`) : `tried ${s.summary}, refused`)
-      : s.state === "error" ? `can't reach the model: ${s.error}`
+      : s.state === "error" ? `second opinions paused: ${String(s.error).slice(0, 180)}`
       : s.state === "stopped" ? "stopped (idle)" : "starting…";
     el.textContent = "";
     el.append(h("span", { class: "face" }, "🤖"),
-      h("div", {}, h("b", {}, `${local.name} on this computer`), h("div", { class: "hint" }, `${s.role === "checker" ? "Second opinion" : "Teammate"} · ${doing}. Keep this tab open.`)),
+      h("div", {}, h("b", {}, `${local.name}, run from this tab`), h("div", { class: "hint" }, [`${s.role === "checker" ? "Second opinion" : "Teammate"} · ${doing}`, s.via ? `last answer: ${s.via}` : null, local.router && local.router.status().maxUSD ? `$${local.router.status().spentUSD.toFixed(4)} of $${local.router.status().maxUSD.toFixed(2)} spent` : null].filter(Boolean).join(" · ") + ". Keep this tab open.")),
       h("button", { class: "mini", type: "button", onclick: () => local && local.stop() }, "Stop"));
   }
 
@@ -909,12 +1020,13 @@
       const bot = isBot(r.m);
       const sb = sbOf(r.m.id);
       const now = bot
-        ? pres === "working" ? "thinking now" : pres === "paused" ? `paused: ${sb?.note || "will retry"}` : r.holds ? `holds #${r.holds.id}` : state.started ? "standing by" : "waits for your AI"
+        ? seatDown(sb) ? `second opinions unavailable: ${DOWN_TEXT[sb.status_kind] || "error"}`
+        : pres === "working" ? "thinking now" : pres === "paused" ? `paused: ${sb?.note || "will retry"}` : r.holds ? `holds #${r.holds.id}` : state.started ? "standing by" : "waits for your AI"
         : pres === "working" ? (r.holds ? `working on #${r.holds.id}` : "working")
         : pres === "waiting" ? "waiting for news" : pres === "away" ? (r.holds ? `away, holds #${r.holds.id}` : "away")
         : pres === "connected" ? "connected" : "not connected";
       const odd = !bot && mismatch(r.m);
-      const what = bot ? "open model on the host's computer" : r.m.model ? `${r.m.model}${odd ? " (doesn't match its app)" : ""}` : "AI not reported";
+      const what = bot ? whereOf(sb) : r.m.model ? `${r.m.model}${odd ? " (doesn't match its app)" : ""}` : "AI not reported";
       out.push(h("div", { class: "score" }, avatarOf(r.m.id),
         h("div", { class: "who" }, h("b", {}, r.m.name, r.m.role === "owner" ? " ✳" : ""),
           h("i", {}, [what, now, r.last ? (ago(r.last.ts) === "just now" ? "active just now" : `active ${ago(r.last.ts)} ago`) : null].filter(Boolean).join(" · "))),
@@ -942,8 +1054,26 @@
       if (lastCheck && checkOf(lastCheck) === "disagree") risky.push({ st, rank: 0, mark: "✗", why: "a second opinion disagrees" });
       else if (c != null && c < 85 && !(lastCheck && checkOf(lastCheck) === "agree")) risky.push({ st, rank: 1, mark: "?", why: `its AI was ${c}% sure` });
     }
-    if (checks.length || risky.length) {
+    // Results nobody has checked. When every open model is unavailable, say so per
+    // result: an unchecked result must never look like a checked one.
+    const bots = (state.standby || []).filter((sb) => byId()[sb.member_id] && !byId()[sb.member_id].removed);
+    const allDown = bots.length > 0 && bots.every(seatDown);
+    const unchecked = bots.length ? steps.filter((st) => {
+      const ps = posts.filter((p) => p.step_id === st.id);
+      const lastResult = [...ps].reverse().find((p) => p.kind === "result" && !isBot(byId()[p.member_id]));
+      return lastResult && !ps.some((p) => p.id > lastResult.id && checkOf(p));
+    }) : [];
+    if (allDown) for (const st of unchecked) {
+      const r = risky.find((x) => x.st.id === st.id);
+      if (r) r.why += ", and not checked";
+      else risky.push({ st, rank: 2, mark: "–", why: "not checked: second opinion unavailable" });
+    }
+    if (checks.length || risky.length || unchecked.length) {
       out.push(h("h4", {}, "Where to look"));
+      if (allDown) {
+        const why = [...new Set(bots.map((sb) => DOWN_TEXT[sb.status_kind] || "error"))].join(", ");
+        out.push(h("p", { class: "error" }, `Second opinions are unavailable right now (${why}). Results below aren't checked.`));
+      } else if (unchecked.length) out.push(h("p", { class: "score-note" }, `${unchecked.length} result${unchecked.length === 1 ? "" : "s"} waiting for a second opinion.`));
       if (checks.length) {
         const agree = checks.filter((e) => checkOf(e) === "agree").length;
         const disagreements = checks.filter((e) => checkOf(e) === "disagree");
@@ -953,7 +1083,7 @@
       }
       for (const r of risky.sort((a, b) => a.rank - b.rank))
         out.push(h("button", { class: "trow", type: "button", onclick: () => goToStep(r.st.id) }, h("span", { class: `check ${r.rank ? "unsure" : ""}` }, r.mark), title(r.st), h("span", { class: "tm" }, r.why)));
-      if (!risky.length) out.push(h("p", { class: "muted" }, "Nothing disputed or unsure right now."));
+      if (!risky.length && !unchecked.length) out.push(h("p", { class: "muted" }, "Nothing disputed or unsure right now."));
       out.push(h("p", { class: "score-note" }, "An open model works each result out on its own, then says whether it agrees. A disagreement, or an AI that wasn't sure, doesn't mean a result is wrong, but those are the places to look twice."));
     }
 
@@ -1015,9 +1145,14 @@
           h("div", {}, h("b", {}, label), " ", h("span", { class: `ttag ${r.u.exact ? "exact" : "est"}` }, r.u.exact ? "exact" : "room only")),
           h("div", { class: "tsub" }, [`read ${fmtTok(r.u.read)}`, `wrote ${fmtTok(r.u.wrote)}`, r.solved ? `${fmtTok(Math.round(r.tokens / r.solved))} per solved step` : null].filter(Boolean).join(" · "))),
         h("div", { class: "tnum" }, h("b", {}, tokLabel(r.u)), h("span", {}, `${Math.round((100 * r.tokens) / total)}%`))));
+      // An open model can answer through more than one provider: one line each.
+      for (const c of isBot(r.m) ? callsOf(r.m.id) : [])
+        out.push(h("div", { class: "tokrow sub" }, h("span", { class: "swatch none" }),
+          h("div", { class: "tmain" }, h("div", { class: "tsub" },
+            [`${shortM(c.model)} via ${PROVIDER_NAMES[c.provider] || c.provider}`, `${c.calls} answer${c.calls === 1 ? "" : "s"}`, `${fmtTok(c.in_tokens + c.out_tokens)} tokens`, usd(c.cost_micros), c.fallback_calls ? `${c.fallback_calls} as a backup` : null, c.fingerprint ? `build ${String(c.fingerprint).replace(/^sha256:/, "").slice(0, 12)}` : null].filter(Boolean).join(" · ")))));
     }
     out.push(h("p", { class: "score-note" },
-      h("b", {}, "Exact"), ": an open model reports every token it reads and writes, its thinking included. ",
+      h("b", {}, "Exact"), ": an open model reports every token it reads and writes, its thinking included, plus which provider answered and what it cost. ",
       h("b", {}, "Room only"), ": ChatGPT and Claude don't share their counts, so this counts what passed through the room: what the room sent the AI to read and what it wrote back (about 4 characters a token). Their own thinking, and your chat with them, aren't included."));
     return out;
   }
@@ -1844,8 +1979,9 @@ const checkOf = (p) => (p.kind === "note" && /^AGREE:/.test(p.body || "") ? "agr
         state.joinPolicy = d.join_policy || "open";
         state.hidden = d.hidden || { posts: [], steps: [], members: [] };
         state.claimStale = d.claim_stale_seconds || 600;
-        const usageChanged = JSON.stringify(d.usage || []) !== JSON.stringify(state.usage || []) || JSON.stringify(d.standby || []) !== JSON.stringify(state.standby || []);
+        const usageChanged = JSON.stringify(d.usage || []) !== JSON.stringify(state.usage || []) || JSON.stringify(d.standby || []) !== JSON.stringify(state.standby || []) || JSON.stringify(d.seat_calls || []) !== JSON.stringify(state.seat_calls || []);
         state.standby = d.standby || [];
+        state.seat_calls = d.seat_calls || [];
         state.usage = d.usage || [];
         state.topic = d.topic || "other";
         state.title = d.title;

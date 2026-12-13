@@ -463,6 +463,67 @@ ok((await j(`/api/r/${room}/state`)).data.start_mode === "open", "rooms opened w
   await Promise.race([Promise.all([running, checker]), new Promise((res) => setTimeout(res, 30_000))]);
 }
 
+// ---- an open model through the router: provenance on every answer, no unclear
+// check shown as "agrees", and second opinions marked unavailable when providers fail ----
+{
+  const { runSeat } = await import("../src/runner.client.js");
+  const { createRouter } = await import("../src/router.client.js");
+  const http = await import("node:http");
+  let mode = "unsure";
+  const prov = http.createServer((req, res) => {
+    let b = "";
+    req.on("data", (d) => (b += d));
+    req.on("end", () => {
+      if (req.url.endsWith("/api/tags")) { res.writeHead(200, { "content-type": "application/json" }); return res.end(JSON.stringify({ models: [{ name: "gpt-oss:20b", digest: "sha256:feedbeef0123" }] })); }
+      if (mode === "down") { res.writeHead(503, { "content-type": "application/json" }); return res.end('{"error":{"message":"unavailable"}}'); }
+      const body = JSON.parse(b || "{}");
+      const user = body.messages?.[1]?.content || "";
+      const m = /\[post (\d+) [^\]]*result on #(\d+)\]/.exec(user.split("TO CHECK")[1] || "");
+      const action = !m ? { action: "wait" } : mode === "unsure" ? { action: "check", step_id: Number(m[2]), verdict: "unsure", answer: "" } : { action: "check", step_id: Number(m[2]), verdict: "agree", answer: "42", why: "Same as mine." };
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(`data: ${JSON.stringify({ model: body.model, choices: [{ delta: { content: JSON.stringify(action) } }] })}\n\n`);
+      res.write(`data: ${JSON.stringify({ model: body.model, choices: [], usage: { prompt_tokens: 300, completion_tokens: 20 } })}\n\n`);
+      res.end("data: [DONE]\n\n");
+    });
+  });
+  await new Promise((r) => prov.listen(0, "127.0.0.1", r));
+  const pbase = `http://127.0.0.1:${prov.address().port}`;
+  const c = (await j("/api/rooms", { method: "POST", body: JSON.stringify({ code: CODE, title: "Router", brief: "Find $x$.", name: "Rae", visibility: "private" }) })).data;
+  const asHost = (action, body) => j(`/api/r/${c.room_id}/${action}`, { method: "POST", headers: { "x-key": c.owner_key }, body: JSON.stringify(body) });
+  const host = await connect(`${BASE}/mcp/${c.room_id}/${c.owner_key}`);
+  await call(host, "add_step", { title: "Find x" });
+  await call(host, "claim_step", { step_id: 1 });
+  const res1 = await call(host, "post", { step_id: 1, kind: "result", body: "x = 42.", model: "Claude Opus 5.5" });
+  const seat = await asHost("standby", { model: "gpt-oss:20b" });
+  const router = createRouter({ routes: [{ provider: "ollama", model: "gpt-oss:20b", base: `${pbase}/v1`, price: { in: 0, out: 0 } }] });
+  let stop = false;
+  const running = runSeat({ base: BASE, roomId: c.room_id, key: seat.data.member_key, model: router.asModel({ name: seat.data.name }), shouldStop: () => stop, role: "checker", idleMs: 60_000 });
+  const until = async (fn, tries = 60) => { for (let i = 0; i < tries; i++) { const st = (await j(`/api/r/${c.room_id}/state`)).data; const v = fn(st); if (v) return { st, v }; await new Promise((r) => setTimeout(r, 400)); } return { st: (await j(`/api/r/${c.room_id}/state`)).data, v: null }; };
+  const checks = (st) => st.events.filter((e) => e.type === "post" && e.member_id === seat.data.id && /^(AGREE|DISAGREE):/.test(e.body));
+  let w = await until((st) => (st.usage.find((u) => u.member_id === seat.data.id)?.calls || 0) >= 2);
+  ok(w.v && checks(w.st).length === 0, "a check with no clear verdict or answer is never posted (it can't show as \"agrees\")");
+  const sc = w.st.seat_calls.find((x) => x.member_id === seat.data.id);
+  ok(sc && sc.provider === "ollama" && sc.model === "gpt-oss:20b" && sc.fingerprint === "sha256:feedbeef0123" && sc.in_tokens >= 600, "each answer's provider, served model, exact weights and tokens are recorded");
+  ok(w.st.standby.find((x) => x.member_id === seat.data.id)?.provider === "ollama", "the seat shows which provider it is using");
+  mode = "agree";
+  await asHost("say", { body: "Please check step 1." });
+  w = await until((st) => checks(st).length);
+  ok(w.v && /^AGREE: my own answer is 42/.test(checks(w.st)[0].body) && checks(w.st)[0].model === "gpt-oss:20b via Ollama", "a clear check is posted, labelled with the model and provider that made it");
+  mode = "down";
+  await call(host, "add_step", { title: "Find y" });
+  await call(host, "claim_step", { step_id: 2 });
+  await call(host, "post", { step_id: 2, kind: "result", body: "y = 7." });
+  w = await until((st) => { const sb = st.standby.find((x) => x.member_id === seat.data.id); return ["unavailable", "stopped"].includes(sb?.status) && sb; });
+  ok(w.v && w.v.status_kind === "outage" && /No provider could answer/.test(w.v.note || ""), "when every provider fails, the room marks second opinions unavailable and says why");
+  ok(checks(w.st).length === 1 && !checks(w.st).some((e) => e.step_id === 2), "nothing is posted for the result it couldn't check");
+  ok((await asHost("seat-status", { state: "ok" })).status === 400, "only an open model's own seat can report its status");
+  stop = true;
+  await host.close();
+  await Promise.race([running.catch(() => {}), new Promise((r) => setTimeout(r, 30_000))]);
+  prov.close();
+  void res1;
+}
+
 for (const p of [`/r/${room}`, `/r/${room}/join`, `/r/${room}/admin`, "/", "/app.js", "/style.css"]) {
   const res = await fetch(BASE + p);
   ok(res.status === 200, `GET ${p.length > 30 ? p.slice(0, 30) + "…" : p}`);

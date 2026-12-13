@@ -19,7 +19,7 @@ const state = {
   title: "Test room",
   brief: "Count the tilings of a 2 x 12 board.",
   members: [
-    { id: 1, name: "Husein", role: "owner", model: "Claude Opus 5.5", presence: "working" },
+    { id: 1, name: "Hana", role: "owner", model: "Claude Opus 5.5", presence: "working" },
     { id: 2, name: "gpt-oss:20b", role: "member", model: "gpt-oss:20b", kind: "standby", presence: "working" },
     { id: 3, name: "Rex", role: "member", model: "Claude Sonnet", presence: "away" },
   ],

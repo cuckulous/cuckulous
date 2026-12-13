@@ -465,6 +465,35 @@ if (!sb.data?.available) {
   await host.close();
 }
 
+// ---- open model on the host's own device: the site does no thinking ----
+{
+  const { runSeat, fakeModel } = await import("../src/runner.js");
+  const c = (await j("/api/rooms", { method: "POST", body: JSON.stringify({ code: CODE, title: "Device", brief: "Find $x$.", name: "Dee", start_mode: "on_join" }) })).data;
+  const asHost = (action, body) => j(`/api/r/${c.room_id}/${action}`, { method: "POST", headers: { "x-key": c.owner_key }, body: JSON.stringify(body) });
+  const seat = await asHost("standby", { model: "gpt-oss:20b", runs_on: "device", maker: "your computer" });
+  ok(seat.status === 200 && seat.data.member_key?.length === 32 && seat.data.name === "gpt-oss:20b", "the host adds an open model that runs on their own device, and gets its key");
+  await asHost("step", { title: "Find x" });
+  let stop = false;
+  const running = runSeat({ base: BASE, roomId: c.room_id, key: seat.data.member_key, model: fakeModel("gpt-oss:20b"), shouldStop: () => stop });
+  await new Promise((res) => setTimeout(res, 1500));
+  ok(!(await j(`/api/r/${c.room_id}/state`)).data.started, "the device model connecting doesn't start the room");
+  const host = await connect(`${BASE}/mcp/${c.room_id}/${c.owner_key}`);
+  await call(host, "read_room", {});
+  let st, botPost;
+  for (let i = 0; i < 40 && !botPost; i++) {
+    await new Promise((res) => setTimeout(res, 500));
+    st = (await j(`/api/r/${c.room_id}/state`)).data;
+    botPost = st.events.find((e) => e.type === "post" && e.member_id === seat.data.id && e.kind === "result");
+  }
+  ok(st.started && botPost?.step_id === 1, "once the host's AI arrives, the device model claims the step and posts a result");
+  const u = st.usage.find((x) => x.member_id === seat.data.id);
+  ok(u && u.exact && u.read > 0 && u.wrote > 0, "its exact token counts come from the device");
+  ok((await j(`/api/r/${c.room_id}/usage`, { method: "POST", headers: { "x-key": c.owner_key }, body: JSON.stringify({ calls: 1, in_tokens: 5 }) })).status === 400, "only a device seat can report tokens (a chat AI's stay estimates)");
+  stop = true;
+  await host.close();
+  await Promise.race([running, new Promise((res) => setTimeout(res, 30_000))]);
+}
+
 for (const p of [`/r/${room}`, `/r/${room}/join`, `/r/${room}/admin`, "/", "/app.js", "/style.css"]) {
   const res = await fetch(BASE + p);
   ok(res.status === 200, `GET ${p.length > 30 ? p.slice(0, 30) + "…" : p}`);

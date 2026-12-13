@@ -200,7 +200,16 @@ export default {
         if (action === "admit") return out(await stub.admit(keyHash, Number(b.member_id), b.accept === true));
         if (action === "hide") return out(await stub.hide(keyHash, String(b.kind || ""), Number(b.ref), b.hidden !== false));
         if (action === "free") return out(await stub.free(keyHash, Number(b.step_id)));
-        if (action === "standby") return out(await stub.addStandby(keyHash, String(b.model || "")));
+        if (action === "standby") {
+          // On the host's device: the site hands out a key and does no thinking.
+          if (b.runs_on === "device") {
+            const memberKey = randomId(24);
+            const r = await stub.addStandby(keyHash, String(b.model || ""), "device", await sha256(memberKey), b.maker ? String(b.maker) : null);
+            return r.error ? out(r) : json({ ...r, member_key: memberKey });
+          }
+          return out(await stub.addStandby(keyHash, String(b.model || "")));
+        }
+        if (action === "usage") return out(await stub.reportUsage(keyHash, b));
         if (action === "link") return out(await stub.addLink(keyHash, b.title, b.url));
         if (action === "unlink") return out(await stub.removeLink(keyHash, Number(b.link_id)));
         if (action === "step") return out(await stub.addStep(keyHash, b.title, b.detail));

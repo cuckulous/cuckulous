@@ -99,6 +99,13 @@ export class Room extends DurableObject {
     this.sql.exec(
       "CREATE TABLE IF NOT EXISTS usage(member_id INTEGER PRIMARY KEY, calls INTEGER DEFAULT 0, read_chars INTEGER DEFAULT 0, wrote_chars INTEGER DEFAULT 0, in_tokens INTEGER DEFAULT 0, out_tokens INTEGER DEFAULT 0, neurons REAL DEFAULT 0, exact INTEGER DEFAULT 0)",
     );
+    // Where an open model thinks: "device" (the user's own computer or browser,
+    // which connects like any AI) or "server" (Workers AI, driven by this object).
+    try {
+      this.sql.exec("ALTER TABLE standby ADD COLUMN runs_on TEXT DEFAULT 'server'");
+    } catch {
+      // already there
+    }
     try {
       this.sql.exec("ALTER TABLE steps ADD COLUMN claimed_at INTEGER");
     } catch {
@@ -159,6 +166,8 @@ export class Room extends DurableObject {
     p.seen = Date.now();
     this.presence.set(m.id, p);
     if (this.started() || this.startMode() !== "on_join") return;
+    // An open model never starts the room; it starts with the host's AI or a friend's.
+    if (m.kind === "standby") return;
     // The host's own AI starts the room only when an open model is already waiting for it.
     if (m.role === "owner" && !this.standbyRows().length) return;
     this.startNow(m.id);
@@ -247,10 +256,10 @@ export class Room extends DurableObject {
   // call open; away: acted before but quiet now; connected: the app connected
   // but the AI hasn't acted yet; new: never connected.
   presenceOf(m) {
-    if (m.kind === "standby") {
+    const sb = m.kind === "standby" ? this.sql.exec("SELECT paused_until, runs_on FROM standby WHERE member_id = ?", m.id).toArray()[0] : null;
+    if (sb && sb.runs_on !== "device") {
       if (this.thinking.has(m.id)) return "working";
-      const row = this.sql.exec("SELECT paused_until FROM standby WHERE member_id = ?", m.id).toArray()[0];
-      return row && row.paused_until > Date.now() ? "paused" : "waiting";
+      return sb.paused_until > Date.now() ? "paused" : "waiting";
     }
     const p = this.presence.get(m.id);
     if (p && p.waiting > 0) return "waiting";
@@ -819,9 +828,9 @@ export class Room extends DurableObject {
       events,
       last_event_id: last,
       standby: this.sql
-        .exec("SELECT member_id, model_id, turns, note, paused_until FROM standby")
+        .exec("SELECT member_id, model_id, turns, note, paused_until, runs_on FROM standby")
         .toArray()
-        .map((r) => ({ ...r, maker: standbyModel(r.model_id)?.maker || null, paused: r.paused_until > Date.now() })),
+        .map((r) => ({ ...r, maker: standbyModel(r.model_id)?.maker || (r.runs_on === "device" ? "your device" : null), paused: r.paused_until > Date.now() })),
       // Tokens per member. Exact when the model reported them; otherwise an
       // estimate from what passed through the room (about 4 characters a token).
       usage: this.sql.exec("SELECT * FROM usage").toArray().map((u) => ({
@@ -852,6 +861,19 @@ export class Room extends DurableObject {
     this.addUsage(m.id, { calls: 1, read_chars: Math.max(0, readChars | 0), wrote_chars: Math.max(0, wroteChars | 0) });
   }
 
+  // An open model running on the user's device reports the exact tokens its
+  // runtime counted (Ollama, LM Studio, the browser engine).
+  async reportUsage(keyHash, d) {
+    const m = this.member(keyHash);
+    if (!m) return err("This key is not a member of the room.");
+    const sb = m.kind === "standby" && this.sql.exec("SELECT runs_on FROM standby WHERE member_id = ?", m.id).toArray()[0];
+    if (!sb || sb.runs_on !== "device") return err("Only an open model running on a device reports its own tokens.");
+    const n = (v, max) => Math.max(0, Math.min(max, Math.round(Number(v) || 0)));
+    this.addUsage(m.id, { calls: n(d.calls, 10), in_tokens: n(d.in_tokens, 200_000), out_tokens: n(d.out_tokens, 50_000), exact: true });
+    this.sql.exec("UPDATE standby SET turns = turns + ? WHERE member_id = ?", n(d.calls, 10), m.id);
+    return { ok: true };
+  }
+
   // ---- open models on standby ----
   standbyRows() {
     return this.sql
@@ -866,26 +888,31 @@ export class Room extends DurableObject {
   }
 
   // The host adds an open model. It works like any member, through the same rules.
-  async addStandby(ownerKeyHash, modelId) {
+  // runsOn "device": the model runs on the host's own computer or browser and
+  // connects with its own key (memberKeyHash); the site does no thinking for it.
+  async addStandby(ownerKeyHash, modelId, runsOn = "server", memberKeyHash = null, maker = null) {
     const w = this.writer(ownerKeyHash);
     if (w.error) return w;
     if (w.member.role !== "owner") return err("Only the host can add an open model.");
-    if (!this.standbyAvailable()) return err("Open models aren't set up on this site yet.");
-    const model = standbyModel(modelId);
-    if (!model) return err("Pick one of the listed open models.");
+    const device = runsOn === "device";
+    if (!device && !this.standbyAvailable()) return err("Open models aren't set up on this site yet.");
+    const label = cleanLabel(modelId);
+    const model = device ? (label ? { id: label, name: label, maker: cleanLabel(maker) || "your device" } : null) : standbyModel(modelId);
+    if (!model) return err(device ? "Give the model's name." : "Pick one of the listed open models.");
     if (this.standbyRows().length >= STANDBY_LIMITS.perRoom) return err(`A room can have at most ${STANDBY_LIMITS.perRoom} open models.`);
     const active = this.sql.exec("SELECT COUNT(*) AS n FROM members WHERE removed_at IS NULL").one().n;
     if (active >= LIMITS.members) return err(`A room holds at most ${LIMITS.members} members.`);
     let name = model.name;
     for (let i = 2; this.sql.exec("SELECT COUNT(*) AS n FROM members WHERE removed_at IS NULL AND lower(name) = lower(?)", name).one().n; i++) name = `${model.name} ${i}`;
     const now = Date.now();
-    // Not a usable key: connector keys are hashed to hex, so nothing can sign in as it.
+    // A server seat has no usable key (connector keys hash to hex, so nothing can
+    // sign in as it). A device seat gets a real key, held by the host's device.
     this.sql.exec(
-      "INSERT INTO members(name, key_hash, role, created_at, icon, kind, app, model) VALUES (?, ?, 'member', ?, '🤖', 'standby', 'Workers AI', ?)",
-      name, `standby:${crypto.randomUUID()}`, now, model.name,
+      "INSERT INTO members(name, key_hash, role, created_at, icon, kind, app, model) VALUES (?, ?, 'member', ?, '🤖', 'standby', ?, ?)",
+      name, device ? memberKeyHash : `standby:${crypto.randomUUID()}`, now, device ? "your device" : "Workers AI", model.name,
     );
     const id = this.sql.exec("SELECT last_insert_rowid() AS id").one().id;
-    this.sql.exec("INSERT INTO standby(member_id, model_id, created_at) VALUES (?, ?, ?)", id, model.id, now);
+    this.sql.exec("INSERT INTO standby(member_id, model_id, created_at, runs_on) VALUES (?, ?, ?, ?)", id, model.id, now, device ? "device" : "server");
     this.event(w.member.id, "standby_added", null, model.id, String(id));
     // In on_join rooms, the open model starts the room once the host's AI is here.
     const ownerHere = ["working", "waiting"].includes(this.presenceOf(w.member));
@@ -894,8 +921,11 @@ export class Room extends DurableObject {
     return { ok: true, id, name };
   }
 
+  serverStandbyRows() {
+    return this.standbyRows().filter((r) => r.runs_on !== "device");
+  }
   async kickStandby(delayMs = 1500) {
-    if (!this.exists() || !this.started() || !this.standbyRows().length) return;
+    if (!this.exists() || !this.started() || !this.serverStandbyRows().length) return;
     const when = Date.now() + delayMs;
     const cur = await this.ctx.storage.getAlarm();
     if (!cur || cur > when) await this.ctx.storage.setAlarm(when);
@@ -904,7 +934,7 @@ export class Room extends DurableObject {
   // Each open model takes a turn when something it hasn't seen happened.
   async alarm() {
     if (!this.exists() || !this.started()) return;
-    const next = (await Promise.all(this.standbyRows().map((r) => this.standbyTurn(r).catch(() => Date.now() + 60_000)))).filter((t) => t != null);
+    const next = (await Promise.all(this.serverStandbyRows().map((r) => this.standbyTurn(r).catch(() => Date.now() + 60_000)))).filter((t) => t != null);
     if (!next.length) return;
     const when = Math.max(Date.now() + 500, Math.min(...next));
     const cur = await this.ctx.storage.getAlarm();

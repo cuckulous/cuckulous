@@ -292,7 +292,15 @@ ok((await fetch(`${BASE}/r/${privRoom.data.room_id}/invite`)).status === 200, "i
   ok(!(await call(ari, "claim_step", { step_id: 1 })).isError, "an AI can claim a step");
   rr = await call(ari, "claim_step", { step_id: 2 });
   ok(rr.isError && /one step at a time/.test(rr.data), "it can't grab a second step while the first has no result");
-  await call(ari, "post", { step_id: 1, kind: "result", body: "Step one done." });
+  const before = (await j(`/api/r/${r.room_id}/state`)).data;
+  rr = await call(ari, "claim_step", { step_id: 1 });
+  const after = (await j(`/api/r/${r.room_id}/state`)).data;
+  ok(rr.isError && /already hold step #1/.test(rr.data) && after.events.length === before.events.length && after.steps[0].claimed_at === before.steps[0].claimed_at,
+    "claiming a step it already holds changes nothing (so re-claiming can't keep a step forever)");
+  const resPost = await call(ari, "post", { step_id: 1, kind: "result", body: "Step one done." });
+  rr = await call(host, "read_room", { since_event: 0 });
+  ok(rr.data.activity.find((e) => e.event_id === resPost.data.post_id)?.post_id === resPost.data.post_id && rr.data.board.find((x) => x.step_id === 1).result_post_ids.includes(resPost.data.post_id),
+    "read_room shows each post's post_id, and each step lists its result_post_ids (what merge_step needs)");
   ok(!(await call(ari, "claim_step", { step_id: 2 })).isError, "after posting a result, it can take the next step");
 
   // Stale claims open up (the timeout is short in tests: CLAIM_STALE_SECONDS in .dev.vars).

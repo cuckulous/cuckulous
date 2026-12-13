@@ -559,6 +559,10 @@ export class Room extends DurableObject {
     if (!s) return err("No such step.");
     if (this.isHiddenStep(stepId)) return err("The host hid that step.");
     if (s.status === "done") return err("That step is already merged.");
+    // Claiming a step you already hold changes nothing (and doesn't restart its
+    // stall timer, so nobody can keep a step forever by re-claiming it).
+    if (s.status === "claimed" && s.claimed_by === w.member.id)
+      return err(`You already hold step #${stepId}. Post its result next (post with kind "result" and step_id ${stepId}).`);
     const now = Date.now();
     // Has this member posted on a step since they claimed it?
     const progressed = (step, memberId, kind = null) =>

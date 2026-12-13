@@ -24,7 +24,7 @@ export const LIMITS = {
   eventsPerMember: 400, // actions one member may take in a room
   pending: 10, // people waiting to be let in
   claimStaleSeconds: 600, // a claim with no post for this long opens up for others
-  openModelStallSeconds: 180, // an open model holding a step with no post opens it up sooner
+  openModelStallSeconds: 300, // an open model holding a step with no post opens it up sooner (a laptop needs 1-4 min per answer)
   openModelsPerRoom: 3,
 };
 

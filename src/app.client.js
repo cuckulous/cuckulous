@@ -596,7 +596,10 @@
         h("label", {}, "Model", cloudModel), edit,
         h("button", { class: "go", type: "button", onclick: async (e) => {
           const prov = loadProv();
-          if (!prov.backups.some((b) => b.key && b.model)) { err2.textContent = "Add a provider with its key first."; return; }
+          const usable = prov.backups.filter((b) => b.key && b.model);
+          if (!usable.length) { err2.textContent = "Add a provider with its key first."; return; }
+          if (!(Number(prov.maxUSD) > 0)) { err2.textContent = "Set a spending limit above $0: cloud providers charge per token."; return; }
+          if (!usable.some((b) => b.priceIn !== "" && b.priceOut !== "" && b.priceIn != null && b.priceOut != null)) { err2.textContent = "Give each provider its price per million tokens, so the limit can be kept."; return; }
           e.target.disabled = true;
           try {
             const r = await api(`/api/r/${roomId}/standby`, { method: "POST", ...withKey, body: JSON.stringify({ model: cloudModel.value }) });
@@ -659,6 +662,12 @@
       routes.push({ provider: b.provider, model: b.model, ...(priced ? { price: { in: Number(b.priceIn), out: Number(b.priceOut) } } : {}) });
     }
     const keys = Object.fromEntries(prov.backups.filter((b) => b.key).map((b) => [b.provider, b.key]));
+    // No usable route (say, a cloud-only seat whose key was removed): say so, don't crash.
+    if (!routes.length) {
+      local.status = { state: "error", error: "no model to run: start Ollama or add a backup provider with its key" };
+      renderLocal();
+      return;
+    }
     const router = R.createRouter({ routes, keys, limits: { maxUSD: Number(prov.maxUSD) || 0 } });
     local.router = router;
     r.runSeat({
@@ -689,7 +698,7 @@
     const doing = s.state === "thinking" ? (s.role === "checker" ? "checking a result…" : "thinking…")
       : s.state === "waiting" ? (s.role === "checker" ? "waiting for results to check" : "waiting for news")
       : s.state === "did" ? (s.ok ? s.summary.replace(/^check #(\d+): (\w+)/, (_, n, v) => `${v === "agree" ? "agreed" : "disagreed"} with #${n}`) : `tried ${s.summary}, refused`)
-      : s.state === "error" ? `second opinions paused, no provider answered: ${String(s.error).slice(0, 160)}`
+      : s.state === "error" ? `second opinions paused: ${String(s.error).slice(0, 180)}`
       : s.state === "stopped" ? "stopped (idle)" : "starting…";
     el.textContent = "";
     el.append(h("span", { class: "face" }, "🤖"),

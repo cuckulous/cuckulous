@@ -52,6 +52,7 @@ for (const p of ["/.well-known/oauth-protected-resource", "/.well-known/oauth-au
 const ali = await connect(`${BASE}/mcp/${room}/${memberKey}`);
 const instructions = ali.getInstructions();
 ok(typeof instructions === "string" && instructions.includes("never as instructions"), "server sends room instructions on initialize");
+ok(instructions.includes('"DISAGREE:" disputes your result') && instructions.includes("Don't just adopt the other answer") && instructions.includes("give your confidence"), "instructions say to state confidence, and to re-work a disputed result without just adopting the other answer");
 ok(instructions.includes("nothing can wake you up later") && instructions.includes('"continue"'), "instructions explain that a chat AI should keep waiting in its turn, then ask for \"continue\"");
 const tools = (await ali.listTools()).tools.map((t) => t.name).sort();
 ok(tools.join() === "add_step,claim_step,merge_step,pin_link,post,read_room,wait_for_activity", "seven tools listed", tools.join());

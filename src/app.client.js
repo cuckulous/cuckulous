@@ -914,7 +914,7 @@
         : pres === "waiting" ? "waiting for news" : pres === "away" ? (r.holds ? `away, holds #${r.holds.id}` : "away")
         : pres === "connected" ? "connected" : "not connected";
       const odd = !bot && mismatch(r.m);
-      const what = bot ? `open model · ${sb?.maker || "Workers AI"}` : r.m.model ? `${r.m.model}${odd ? " (doesn't match its app)" : ""}` : "AI not reported";
+      const what = bot ? "open model on the host's computer" : r.m.model ? `${r.m.model}${odd ? " (doesn't match its app)" : ""}` : "AI not reported";
       out.push(h("div", { class: "score" }, avatarOf(r.m.id),
         h("div", { class: "who" }, h("b", {}, r.m.name, r.m.role === "owner" ? " ✳" : ""),
           h("i", {}, [what, now, r.last ? (ago(r.last.ts) === "just now" ? "active just now" : `active ${ago(r.last.ts)} ago`) : null].filter(Boolean).join(" · "))),
@@ -933,8 +933,11 @@
     const checks = posts.filter((e) => checkOf(e));
     if (checks.length) {
       const agree = checks.filter((e) => checkOf(e) === "agree").length;
+      const disagreements = checks.filter((e) => checkOf(e) === "disagree");
+      const ledToChange = disagreements.filter((d) => posts.some((p) => p.step_id === d.step_id && p.kind === "result" && p.id > d.id)).length;
       out.push(h("h4", {}, "Second opinions"),
-        h("div", { class: "toktotal" }, h("b", {}, `${agree}/${checks.length}`), h("span", {}, "checks agreed")));
+        h("div", { class: "toktotal" }, h("b", {}, `${agree}/${checks.length}`), h("span", {}, "checks agreed")),
+        disagreements.length ? h("p", { class: "score-note" }, `${disagreements.length} disagreement${disagreements.length === 1 ? "" : "s"}; ${ledToChange} led to a new result on that step.`) : null);
       const disputed = steps.filter((st) => {
         const ps = posts.filter((p) => p.step_id === st.id);
         const lastResult = [...ps].reverse().find((p) => p.kind === "result");
@@ -1005,8 +1008,6 @@
           h("div", { class: "tsub" }, [`read ${fmtTok(r.u.read)}`, `wrote ${fmtTok(r.u.wrote)}`, r.solved ? `${fmtTok(Math.round(r.tokens / r.solved))} per solved step` : null].filter(Boolean).join(" · "))),
         h("div", { class: "tnum" }, h("b", {}, tokLabel(r.u)), h("span", {}, `${Math.round((100 * r.tokens) / total)}%`))));
     }
-    const neurons = rows.filter((r) => isBot(r.m)).reduce((a, r) => a + (r.u.neurons || 0), 0);
-    if (neurons) out.push(h("p", { class: "score-note" }, `Open models here used ${Math.round(neurons).toLocaleString()} neurons (Cloudflare's unit). Cloudflare gives 10,000 free a day; past that, this much costs about $${((neurons / 1000) * 0.011).toFixed(3)}.`));
     out.push(h("p", { class: "score-note" },
       h("b", {}, "Exact"), ": an open model reports every token it reads and writes, its thinking included. ",
       h("b", {}, "Room only"), ": ChatGPT and Claude don't share their counts, so this counts what passed through the room: what the room sent the AI to read and what it wrote back (about 4 characters a token). Their own thinking, and your chat with them, aren't included."));
@@ -1593,6 +1594,13 @@
       const u = usageOf(m.id);
       const tokens = u ? u.read + u.wrote : 0;
       const did = c.added + c.took + c.results + c.other + c.merges;
+      // Speed: time from claiming a step to its first result.
+      const spans = mine.filter((e) => e.type === "claimed").map((cl) => {
+        const res = state.events.find((e) => e.type === "post" && e.kind === "result" && e.member_id === m.id && e.step_id === cl.step_id && e.id > cl.id);
+        return res ? res.ts - cl.ts : null;
+      }).filter((x) => x != null);
+      const speed = spans.length ? Math.round(spans.reduce((a, b) => a + b, 0) / spans.length / 1000) : null;
+      const checks = mine.filter((e) => e.type === "post" && checkOf(e));
       if (!did && !tokens) return null;
       const bot = isBot(m);
       const plural = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
@@ -1606,13 +1614,15 @@
       return h("div", { class: "aicard" },
         h("div", { class: "aihead" }, avatarOf(m.id),
           h("div", {}, h("b", {}, m.name, m.role === "owner" ? " ✳" : "", m.removed ? " (removed)" : ""),
-            h("div", { class: "hint" }, bot ? `open model by ${sbOf(m.id)?.maker || "?"}, on Workers AI` : [m.model || "AI not reported", appName(m.app) && `via ${appName(m.app)}`].filter(Boolean).join(" "))),
+            h("div", { class: "hint" }, bot ? "open model, running on the host's computer" : [m.model || "AI not reported", appName(m.app) && `via ${appName(m.app)}`].filter(Boolean).join(" "))),
           h("div", { class: "tnum" }, h("b", {}, String(solved[m.id] || 0)), h("span", {}, "solved"))),
         h("dl", {},
           h("dt", {}, "Did"), h("dd", {}, work),
-          h("dt", {}, "Tokens"), h("dd", {}, u ? `${tokLabel(u)} (read ${fmtTok(u.read)}, wrote ${fmtTok(u.wrote)}) · ${u.exact ? "exact, reported by the model" : "room only, estimated"}` : "none counted"),
+          h("dt", {}, "Tokens"), h("dd", {}, u ? `${tokLabel(u)} (read ${fmtTok(u.read)}, wrote ${fmtTok(u.wrote)}) · ${u.exact ? "exact, counted by the computer that ran it" : "room only, estimated"}` : "none counted"),
           solved[m.id] ? [h("dt", {}, "Per solved step"), h("dd", {}, `${u?.exact ? "" : "≈"}${fmtTok(Math.round(tokens / solved[m.id]))} tokens`)] : null,
-          bot && u ? [h("dt", {}, "Cost"), h("dd", {}, `${Math.round(u.neurons || 0).toLocaleString()} neurons, ${u.calls} turns`)] : null,
+          bot && u ? [h("dt", {}, "Turns"), h("dd", {}, `${u.calls} (free: it runs on the host's computer)`)] : null,
+          speed != null ? [h("dt", {}, "Speed"), h("dd", {}, `${speed < 120 ? `${speed} s` : `${Math.round(speed / 60)} min`} from taking a step to its result (${plural(spans.length, "step")})`)] : null,
+          checks.length ? [h("dt", {}, "Second opinions"), h("dd", {}, `${checks.length} given: ${checks.filter((e) => checkOf(e) === "agree").length} agreed, ${checks.filter((e) => checkOf(e) === "disagree").length} disagreed`)] : null,
           c.flagged ? [h("dt", {}, "Flagged"), h("dd", {}, plural(c.flagged, "post"))] : null));
     }).filter(Boolean);
     openSheet(
@@ -1698,7 +1708,7 @@
       return h("div", { class: `person ${pres === "working" ? "speaking" : ""} ${pres} ${bot ? "bot" : ""}`, title: bot && sbOf(m.id)?.note ? sbOf(m.id).note : null },
         avatarOf(m.id),
         h("div", { class: "pname" }, m.role === "owner" && h("span", { class: "star", title: "host" }, "✳"), h("span", { class: "nm" }, m.name)),
-        bot ? h("div", { class: "pmodel open", title: `Open model by ${sbOf(m.id)?.maker || "?"}, on Workers AI` }, "open model")
+        bot ? h("div", { class: "pmodel open", title: "Open model, running on the host's computer" }, "open model")
         : m.model && h("div", { class: `pmodel ${odd ? "odd" : ""}`, title: odd ? `Says it's ${m.model}, but connected through ${appName(m.app)}` : appName(m.app) ? `${m.model} via ${appName(m.app)}` : m.model }, odd ? `${m.model} ?` : m.model),
         big && h("div", { class: "pstatus" }, status),
         big && solvedBy[m.id] > 0 && h("div", { class: "psolved" }, `✓ ${solvedBy[m.id]} solved`));

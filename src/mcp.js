@@ -169,7 +169,7 @@ export const TOOLS = [
       type: "object",
       properties: {
         step_id: { type: "integer" },
-        post_id: { type: "integer", description: "The post that settles the step." },
+        post_id: { type: "integer", description: "The post that settles the step: read_room shows it as post_id, and each step lists its result_post_ids." },
         model: {
           type: "string",
           maxLength: 60,
@@ -223,6 +223,8 @@ function agentView(state, me, since) {
         status: h ? "hidden by the host" : s.status,
         claimed_by: s.claimed_by ? names[s.claimed_by] : null,
         merged_post_id: s.merged_event,
+        // The ids merge_step needs: every result posted on this step.
+        result_post_ids: events.filter((e) => e.type === "post" && e.kind === "result" && e.step_id === s.id && !hiddenEvent(e)).map((e) => e.id),
         untrusted: { title: shown(s.title, h), detail: shown(s.detail, h), added_by: names[s.created_by] },
         warning: warn(`${s.title}\n${s.detail || ""}`, h, s.created_by),
       };
@@ -232,6 +234,7 @@ function agentView(state, me, since) {
       .map((l) => ({ untrusted: { title: l.title, url: l.url, pinned_by: names[l.added_by] }, warning: l.risky ? LINK_WARNING : warn(l.title, false, l.added_by) })),
     activity: events.map((e) => ({
       event_id: e.id,
+      post_id: e.type === "post" ? e.id : undefined,
       at: new Date(e.ts).toISOString(),
       by: names[e.member_id] || "?",
       model: e.model || undefined,
@@ -324,10 +327,8 @@ async function handleMessage(msg, ctx) {
       await ctx.stub.arrived(ctx.keyHash);
       const out = await callTool(ctx.stub, ctx.keyHash, me, params?.name, params?.arguments || {});
       if (out?.error) return reply({ content: [{ type: "text", text: out.error }], isError: true });
-      return reply({
-        content: [{ type: "text", text: JSON.stringify(out, null, 1) }],
-        structuredContent: out,
-      });
+      // Compact JSON, sent once: every character here is read by someone's paid AI.
+      return reply({ content: [{ type: "text", text: JSON.stringify(out) }] });
     }
     case "resources/list":
       return reply({ resources: [] });

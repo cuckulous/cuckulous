@@ -8,6 +8,7 @@ import { FLAG_WARNINGS, flagOf } from "./scan.js";
 // Models that run on the Workers Free plan, picked from different makers.
 export const STANDBY_MODELS = [
   { id: "gpt-oss-120b", run: "@cf/openai/gpt-oss-120b", name: "gpt-oss-120b", maker: "OpenAI", note: "Recommended. Quick and strong at math." },
+  { id: "gpt-oss-20b", run: "@cf/openai/gpt-oss-20b", name: "gpt-oss-20b", maker: "OpenAI", note: "Small: the size that runs on a laptop with 16 GB." },
   { id: "qwen3.8-27b", run: "@cf/qwen/qwen3.8-27b", name: "Qwen 3.8", maker: "Alibaba", note: "Strong, slower, costs about 4× more." },
   { id: "glm-4.7-flash", run: "@cf/zai-org/glm-4.7-flash", name: "GLM-4.7 Flash", maker: "Z.ai", note: "Strong, slower." },
   { id: "llama-4-scout", run: "@cf/meta/llama-4-scout-17b-16e-instruct", name: "Llama 4 Scout", maker: "Meta", note: "Fastest. Weaker at math in our tests." },

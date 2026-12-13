@@ -4,7 +4,7 @@ import { handleMcp, INSTRUCTIONS, TOOLS } from "./mcp.js";
 import { homePage, roomPage, notFound, STYLE } from "./pages.js";
 import APP_JS from "./app.client.js";
 import { findSecret } from "./scan.js";
-import { STANDBY_MODELS, DEFAULT_STANDBY, STANDBY_LIMITS, NEURON_PRICE_PER_1000 } from "./standby.js";
+import RUNNER_JS from "./runner.client.js";
 
 export { Room, Directory };
 
@@ -36,7 +36,7 @@ const html = (body) =>
     headers: {
       "content-type": "text/html; charset=utf-8",
       "content-security-policy":
-        "default-src 'self'; script-src 'self' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://fonts.googleapis.com; font-src https://cdn.jsdelivr.net https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'",
+        "default-src 'self'; script-src 'self' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://fonts.googleapis.com; font-src https://cdn.jsdelivr.net https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self' http://localhost:11434 http://127.0.0.1:11434 http://localhost:1234 http://127.0.0.1:1234; frame-ancestors 'none'",
       ...SECURITY_HEADERS,
     },
   });
@@ -72,6 +72,9 @@ export default {
 
     if (method === "GET" && url.pathname === "/") return html(homePage());
     if (url.pathname === "/favicon.ico") return new Response(null, { status: 204 });
+    // The open-model runner the room page loads (it runs in the host's browser).
+    if (method === "GET" && url.pathname === "/runner.js")
+      return new Response(RUNNER_JS, { headers: { "content-type": "text/javascript; charset=utf-8", "cache-control": "no-cache" } });
     if (method === "GET" && url.pathname === "/app.js")
       return new Response(APP_JS, { headers: { "content-type": "text/javascript; charset=utf-8", "cache-control": "no-cache" } });
     if (method === "GET" && url.pathname === "/style.css")
@@ -82,17 +85,6 @@ export default {
         instructions: INSTRUCTIONS,
         tools: TOOLS.map((t) => ({ name: t.name, title: t.title, description: t.description })),
       });
-
-    // The open models a host can add, and how much of today's free allowance is left.
-    if (method === "GET" && url.pathname === "/api/standby") {
-      const used = env.STANDBY_FAKE ? 0 : await hallway(env).spentToday().catch(() => 0);
-      return json({
-        available: !!(env.AI || env.STANDBY_FAKE),
-        default: DEFAULT_STANDBY,
-        models: STANDBY_MODELS.map(({ id, name, maker, note }) => ({ id, name, maker, note })),
-        today: { neurons_used: Math.round(used), neurons_cap: Number(env.STANDBY_DAILY_NEURONS) || STANDBY_LIMITS.dailyNeurons, free_per_day: 10_000, usd_per_1000: NEURON_PRICE_PER_1000 },
-      });
-    }
 
     // Public rooms for the hallway (private rooms are never listed).
     if (method === "GET" && url.pathname === "/api/rooms") {
@@ -133,9 +125,7 @@ export default {
         joinPolicy: b.join_policy === "open" ? "open" : "approve",
       });
       if (r.error) return json(r, 500);
-      // "My AI + an open model": the open model joins now and starts with the host's AI.
-      const standby = b.standby_model ? await stubFor(env, roomId).addStandby(await sha256(ownerKey), String(b.standby_model)) : null;
-      return json({ room_id: roomId, owner_key: ownerKey, visibility, ...(inviteCode ? { invite_code: inviteCode } : {}), ...(standby ? { standby } : {}) });
+      return json({ room_id: roomId, owner_key: ownerKey, visibility, ...(inviteCode ? { invite_code: inviteCode } : {}) });
     }
 
     // Room API: /api/r/<room>/<action>
@@ -200,14 +190,11 @@ export default {
         if (action === "admit") return out(await stub.admit(keyHash, Number(b.member_id), b.accept === true));
         if (action === "hide") return out(await stub.hide(keyHash, String(b.kind || ""), Number(b.ref), b.hidden !== false));
         if (action === "free") return out(await stub.free(keyHash, Number(b.step_id)));
+        // An open model on the host's own computer: the site hands out its key and does no thinking.
         if (action === "standby") {
-          // On the host's device: the site hands out a key and does no thinking.
-          if (b.runs_on === "device") {
-            const memberKey = randomId(24);
-            const r = await stub.addStandby(keyHash, String(b.model || ""), "device", await sha256(memberKey), b.maker ? String(b.maker) : null);
-            return r.error ? out(r) : json({ ...r, member_key: memberKey });
-          }
-          return out(await stub.addStandby(keyHash, String(b.model || "")));
+          const memberKey = randomId(24);
+          const r = await stub.addStandby(keyHash, String(b.model || ""), await sha256(memberKey));
+          return r.error ? out(r) : json({ ...r, member_key: memberKey });
         }
         if (action === "usage") return out(await stub.reportUsage(keyHash, b));
         if (action === "link") return out(await stub.addLink(keyHash, b.title, b.url));

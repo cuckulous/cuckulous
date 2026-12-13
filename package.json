@@ -4,8 +4,7 @@
   "type": "module",
   "scripts": {
     "dev": "wrangler dev --port 8799",
-    "dev:offline": "wrangler dev --env test --port 8799",
-    "test": "node test/standby.mjs && node test/e2e.mjs && node test/git-export.mjs",
+    "test": "node test/runner.mjs && node test/e2e.mjs && node test/git-export.mjs",
     "export": "node tools/room-to-git.mjs",
     "deploy": "wrangler deploy",
     "bench": "node bench/run.mjs"

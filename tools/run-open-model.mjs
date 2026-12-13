@@ -7,7 +7,7 @@
 //
 // The host link is the one with /admin# in it (it carries your host key, which
 // is only used to add the seat). Stop with Ctrl-C; the seat stays until you remove it.
-import { chatModel, runSeat } from "../src/runner.js";
+import { chatModel, runSeat } from "../src/runner.client.js";
 
 const args = process.argv.slice(2);
 const flag = (name, dflt) => {
@@ -29,7 +29,7 @@ const endpoint = flag("endpoint", "http://localhost:11434/v1");
 const seat = await (await fetch(`${base}/api/r/${roomId}/standby`, {
   method: "POST",
   headers: { "content-type": "application/json", "x-key": ownerKey },
-  body: JSON.stringify({ model: modelName, runs_on: "device", maker: flag("maker", "your computer") }),
+  body: JSON.stringify({ model: modelName }),
 })).json();
 if (seat.error) {
   console.log(`Couldn't add the seat: ${seat.error}`);

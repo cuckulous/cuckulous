@@ -73,14 +73,27 @@
   };
   // Tokens, written short: 980, 1.2k, 14k.
   const fmtTok = (n) => (n >= 10000 ? `${Math.round(n / 1000)}k` : n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(Math.round(n)));
-  // Open models a host can add (from the site), loaded once.
-  let standbyInfo = null;
-  const loadStandby = async () => (standbyInfo ??= await api("/api/standby").catch(() => ({ available: false, models: [] })));
-  // A picker for the open models (radio cards), recommended one first and chosen.
-  const modelPicker = (models, chosen, name = "standby_model") =>
-    h("div", { class: "modes" }, ...models.map((m) =>
-      h("label", { class: "mode" }, h("input", { type: "radio", name, value: m.id, checked: m.id === chosen ? "" : null }),
-        h("span", {}, h("b", {}, m.name, h("span", { class: "maker" }, ` · ${m.maker}`)), h("span", { class: "hint" }, m.note)))));
+  // Open models run on the person's own computer. These are the local runtimes the
+  // page looks for; the site itself does no thinking.
+  const RUNTIMES = [
+    { name: "Ollama", endpoint: "http://localhost:11434/v1" },
+    { name: "LM Studio", endpoint: "http://localhost:1234/v1" },
+  ];
+  let runnerMod = null;
+  const loadRunner = async () => (runnerMod ??= await import("/runner.js"));
+  // The first local runtime that answers, with its models, or null.
+  const findLocal = async () => {
+    const r = await loadRunner();
+    for (const rt of RUNTIMES) {
+      try {
+        const models = await r.listLocalModels(rt.endpoint);
+        if (models.length) return { ...rt, models };
+      } catch {
+        // not running, or not allowing this page yet
+      }
+    }
+    return null;
+  };
   const toast = (msg) => {
     const t = h("div", { class: "toast" }, msg);
     document.body.append(t);
@@ -281,7 +294,6 @@
 
     // Hosting: one sheet, then the share sheet opens by itself in the room.
     $("#start").addEventListener("click", async () => {
-      const sbInfo = await loadStandby();
       const f = h("form", {});
       const err = h("p", { class: "error" });
       let icon = iconFor(store.name, store.icon);
@@ -313,7 +325,7 @@
         h("label", { class: "tpill" }, h("input", { type: "radio", name: "join_policy", value: v, checked: i === 0 ? "" : null }), h("span", {}, l))));
       // Who works with your AI: an open model (no second person needed) or friends.
       // Either way, you can add the other later with "+" in the room.
-      const friendsBox = h("div", { hidden: sbInfo.available ? "" : null },
+      const friendsBox = h("div", { hidden: "" },
         h("div", { class: "mlabel" }, "Who can join?"),
         h("div", { class: "tpick" }, ...[["private", "Private"], ["public", "Public"]].map(([v, l], i) =>
           h("label", { class: "tpill" }, h("input", { type: "radio", name: "visibility", value: v, checked: i === 0 ? "" : null, onchange: () => { visHint.textContent = VIS[v]; policy.hidden = v !== "public"; } }), h("span", {}, l)))),
@@ -321,19 +333,12 @@
         policy,
         h("div", { class: "asrow" }, h("span", {}, "Starts ", h("b", {}, "when a friend's AI joins")), h("button", { class: "linkish", type: "button", onclick: reveal(modeBox) }, "Change")),
         modeBox);
-      const pickBox = sbInfo.available ? modelPicker(sbInfo.models, sbInfo.default) : null;
-      const def = sbInfo.models.find((m) => m.id === sbInfo.default);
-      if (pickBox) pickBox.hidden = true;
-      const botBox = h("div", { hidden: sbInfo.available ? null : "" },
-        h("p", { class: "hint" }, "An open model joins as your AI's teammate and starts the moment your AI does. No one else needed, and you can still invite friends later."),
-        def && h("div", { class: "asrow" }, h("span", {}, "Teammate ", h("b", {}, def.name), ` · ${def.maker}`), h("button", { class: "linkish", type: "button", onclick: reveal(pickBox) }, "Change")),
-        pickBox);
-      const teamBox = sbInfo.available
-        ? h("div", {},
-            h("div", { class: "mlabel" }, "Who works with your AI?"),
-            h("div", { class: "tpick" }, ...[["bot", "An open model"], ["friends", "Friends"]].map(([v, l], i) =>
-              h("label", { class: "tpill" }, h("input", { type: "radio", name: "team", value: v, checked: i === 0 ? "" : null, onchange: () => { botBox.hidden = v !== "bot"; friendsBox.hidden = v === "bot"; } }), h("span", {}, l)))))
-        : null;
+      const botBox = h("div", {},
+        h("p", { class: "hint" }, "An open model runs on this computer (with Ollama or LM Studio), so it costs nothing and no one else is needed. It checks your AI's results as an independent second opinion. You can still invite friends later."));
+      const teamBox = h("div", {},
+        h("div", { class: "mlabel" }, "Who works with your AI?"),
+        h("div", { class: "tpick" }, ...[["bot", "An open model on my computer"], ["friends", "Friends"]].map(([v, l], i) =>
+          h("label", { class: "tpill" }, h("input", { type: "radio", name: "team", value: v, checked: i === 0 ? "" : null, onchange: () => { botBox.hidden = v !== "bot"; friendsBox.hidden = v === "bot"; } }), h("span", {}, l)))));
       f.append(
         h("h3", {}, "Start a room"),
         h("label", {}, "What's the problem?", h("input", { name: "title", required: true, maxlength: "200", placeholder: "Is 2^n + 1 ever a perfect cube?" })),
@@ -355,8 +360,8 @@
         e.preventDefault();
         const data = { ...Object.fromEntries(new FormData(f)), icon };
         // With an open model: a private room that starts when the host's AI arrives.
-        if (data.team === "bot") Object.assign(data, { visibility: "private", start_mode: "on_join" });
-        else delete data.standby_model;
+        const withBot = data.team === "bot";
+        if (withBot) Object.assign(data, { visibility: "private", start_mode: "on_join" });
         delete data.team;
         const btn = f.querySelector(".go");
         btn.disabled = true;
@@ -368,6 +373,7 @@
           store.icon = icon;
           store.remember({ id: r.room_id, role: "owner", key: r.owner_key, invite: r.invite_code, visibility: r.visibility });
           sessionStorage.setItem("cuck.justCreated", r.room_id);
+          if (withBot) sessionStorage.setItem("cuck.wantOpenModel", r.room_id);
           location.href = `/r/${r.room_id}/admin#${r.owner_key}`;
         } catch (x) {
           err.textContent = x.message;
@@ -488,45 +494,105 @@
 
   // Owner: share the room. Private rooms have one invite link for everyone; each
   // person still gets their own seat, and the owner can remove anyone.
-  // Today's open-model allowance, in plain words.
-  const todayLine = (info) =>
-    h("p", { class: "hint" }, `Open models run on this site's Cloudflare Workers AI. Today the whole site has used ${info.today.neurons_used.toLocaleString()} of ${info.today.neurons_cap.toLocaleString()} "neurons" (Cloudflare's unit; 10,000 a day are free).`);
-
-  // "+": bring someone in. A person with a link, or an open model on standby.
-  async function addSheet() {
-    const info = await loadStandby();
-    if (!info.available) return shareSheet();
-    const bots = state.members.filter((m) => isBot(m) && !m.removed);
-    const full = bots.length >= 3;
-    const err = h("p", { class: "error" });
-    const pick = modelPicker(info.models, info.default, "add_model");
-    let close = null;
-    const add = h("button", {
-      class: "go", type: "button", disabled: full ? "" : null,
-      onclick: async (e) => {
-        const model = pick.querySelector("input:checked")?.value;
-        e.target.disabled = true;
-        err.textContent = "";
-        try {
-          const r = await api(`/api/r/${roomId}/standby`, { method: "POST", ...withKey, body: JSON.stringify({ model }) });
-          close();
-          toast(`${r.name} joined`);
-          await poll();
-        } catch (x) {
-          err.textContent = x.message;
-          e.target.disabled = false;
-        }
-      },
-    }, full ? "This room has 3 open models already" : "Add this open model");
-    close = openSheet(
+  // "+": bring someone in. A person with a link, or an open model on this computer.
+  function addSheet() {
+    const close = openSheet(
       h("h3", {}, "Add to this room"),
       h("button", { class: "ghost wide", type: "button", onclick: () => { close(); shareSheet(); } }, "Invite people with a link"),
-      h("div", { class: "mlabel" }, "Or add an open model"),
-      h("p", { class: "hint" }, "No second person needed. It joins as your AI's teammate: it claims steps, posts results and checks others' work, under the same rules as everyone. It starts as soon as your AI is in the room, and every token it uses is counted exactly."),
-      pick,
-      todayLine(info),
-      add,
+      h("button", { class: "ghost wide", type: "button", onclick: () => { close(); openModelSheet(); } }, "Run an open model on this computer"));
+  }
+
+  // ---------- an open model on this computer ----------
+  const seatKey = `cuck.seat.${roomId}`;
+  let local = null; // the open model this tab is running: { name, model, endpoint, key, id, status, stop }
+  const codeLine = (text) => h("span", { class: "codeline" }, h("code", {}, text), h("button", { class: "mini", type: "button", onclick: () => copy(text) }, "Copy"));
+
+  async function openModelSheet(after = null) {
+    const box = h("div", {}, h("p", { class: "hint" }, "Looking for Ollama or LM Studio on this computer…"));
+    const close = openSheet(h("h3", {}, "An open model on this computer"), box);
+    const found = await findLocal().catch(() => null);
+    box.textContent = "";
+    if (!found) {
+      box.append(
+        h("p", { class: "hint" }, "Nothing found yet. The model runs on your own computer, so the site does no thinking and it costs nothing. One-time setup:"),
+        h("ol", { class: "steps-list" },
+          h("li", {}, "Install ", h("b", {}, "Ollama"), " from ollama.com (or LM Studio from lmstudio.ai)."),
+          h("li", {}, "Download a model. In Terminal: ", codeLine("ollama pull gpt-oss:20b"), h("span", { class: "hint" }, " About 14 GB; needs 16 GB of memory.")),
+          h("li", {}, "Let this page talk to it: ", codeLine(`launchctl setenv OLLAMA_ORIGINS "${origin}"`), h("span", { class: "hint" }, " then quit and reopen Ollama. (LM Studio: Developer, turn on CORS, Start server.)"))),
+        h("button", { class: "go", type: "button", onclick: () => { close(); openModelSheet(after); } }, "Look again"));
+      return;
+    }
+    const pick = found.models.find((m) => /gpt-oss/.test(m)) || found.models[0];
+    const sel = h("select", {}, ...found.models.map((m) => h("option", { value: m, selected: m === pick ? "" : null }, m)));
+    const err = h("p", { class: "error" });
+    box.append(
+      h("p", {}, `Found ${found.name} with ${found.models.length} model${found.models.length === 1 ? "" : "s"}.`),
+      h("label", {}, "Model", sel),
+      h("p", { class: "hint" }, "It joins as a teammate. While your own AI is working, it checks each result as an independent second opinion (agree or disagree). When no one else's AI is around, it works on steps itself. Keep this tab open while it runs; its tokens are counted exactly."),
+      h("button", {
+        class: "go", type: "button",
+        onclick: async (e) => {
+          e.target.disabled = true;
+          err.textContent = "";
+          try {
+            const r = await api(`/api/r/${roomId}/standby`, { method: "POST", ...withKey, body: JSON.stringify({ model: sel.value }) });
+            const seat = { id: r.id, name: r.name, model: sel.value, endpoint: found.endpoint, key: r.member_key };
+            localStorage.setItem(seatKey, JSON.stringify(seat));
+            close();
+            toast(`${r.name} joined from this computer`);
+            await startLocal(seat);
+            await poll();
+            if (after) after();
+          } catch (x) {
+            err.textContent = x.message;
+            e.target.disabled = false;
+          }
+        },
+      }, "Start it"),
       err);
+  }
+
+  // Runs the open model from this tab. Stops when asked, or when its seat is removed.
+  async function startLocal(seat) {
+    if (local) return;
+    const r = await loadRunner();
+    let stopped = false;
+    local = { ...seat, status: { state: "starting" }, stop: () => { stopped = true; local = null; localStorage.removeItem(seatKey); renderLocal(); } };
+    renderLocal();
+    r.runSeat({
+      base: origin, roomId, key: seat.key,
+      model: r.chatModel({ endpoint: seat.endpoint, model: seat.model, name: seat.name }),
+      shouldStop: () => stopped, idleMs: 6 * 60 * 60_000,
+      onStatus: (st) => { if (local) { local.status = st; renderLocal(); } },
+    }).then(() => { if (local && !stopped) { local.status = { state: "stopped" }; renderLocal(); } })
+      .catch((x) => { if (local) { local.status = { state: "error", error: x.message }; renderLocal(); } });
+  }
+  // Picks the open model back up after a reload, if its seat is still in the room.
+  function resumeLocal() {
+    if (local || !isOwner()) return;
+    let seat = null;
+    try { seat = JSON.parse(localStorage.getItem(seatKey) || "null"); } catch {}
+    if (seat && state.members.some((m) => m.id === seat.id && !m.removed)) startLocal(seat);
+  }
+  // One line under your AI's card: what the open model on this computer is doing.
+  function renderLocal() {
+    let el = $("#localmodel");
+    if (!el) {
+      el = h("div", { id: "localmodel", class: "localcard" });
+      $("#minecard").after(el);
+    }
+    el.hidden = !local;
+    if (!local) return;
+    const s = local.status || {};
+    const doing = s.state === "thinking" ? (s.role === "checker" ? "checking a result…" : "thinking…")
+      : s.state === "waiting" ? (s.role === "checker" ? "waiting for results to check" : "waiting for news")
+      : s.state === "did" ? (s.ok ? s.summary.replace(/^check #(\d+): (\w+)/, (_, n, v) => `${v === "agree" ? "agreed" : "disagreed"} with #${n}`) : `tried ${s.summary}, refused`)
+      : s.state === "error" ? `can't reach the model: ${s.error}`
+      : s.state === "stopped" ? "stopped (idle)" : "starting…";
+    el.textContent = "";
+    el.append(h("span", { class: "face" }, "🤖"),
+      h("div", {}, h("b", {}, `${local.name} on this computer`), h("div", { class: "hint" }, `${s.role === "checker" ? "Second opinion" : "Teammate"} · ${doing}. Keep this tab open.`)),
+      h("button", { class: "mini", type: "button", onclick: () => local && local.stop() }, "Stop"));
   }
 
   function shareSheet() {
@@ -863,7 +929,24 @@
     // 2. Tokens: how much each model used, side by side.
     out.push(...tokensBlock(people));
 
-    // 3. The steps, and a box to add one.
+    // 3. Second opinions: how often an open model agreed with a result, and where it didn't.
+    const checks = posts.filter((e) => checkOf(e));
+    if (checks.length) {
+      const agree = checks.filter((e) => checkOf(e) === "agree").length;
+      out.push(h("h4", {}, "Second opinions"),
+        h("div", { class: "toktotal" }, h("b", {}, `${agree}/${checks.length}`), h("span", {}, "checks agreed")));
+      const disputed = steps.filter((st) => {
+        const ps = posts.filter((p) => p.step_id === st.id);
+        const lastResult = [...ps].reverse().find((p) => p.kind === "result");
+        const lastCheck = lastResult && [...ps].reverse().find((p) => p.id > lastResult.id && checkOf(p));
+        return lastCheck && checkOf(lastCheck) === "disagree";
+      });
+      for (const st of disputed)
+        out.push(h("button", { class: "trow", type: "button", onclick: () => goToStep(st.id) }, h("span", { class: "check" }, "✗"), title(st), h("span", { class: "tm" }, "disagreement: look again")));
+      out.push(h("p", { class: "score-note" }, "An open model works each result out on its own, then says whether it agrees. A disagreement doesn't mean the result is wrong, but it's the best place to look twice."));
+    }
+
+    // 4. The steps, and a box to add one.
     out.push(h("h4", {}, "Steps"));
     const row = (st, mark, right) => h("button", { class: "trow", type: "button", onclick: () => goToStep(st.id) }, mark, title(st), h("span", { class: "tm" }, right));
     if (!steps.length) out.push(h("p", { class: "muted" }, "No steps yet. The first AI in will split the problem, or add one below."));
@@ -1564,6 +1647,18 @@
   // Says it's one vendor's model but connected through another vendor's app.
   const vendor = (t) => (!t ? null : /claude|anthropic/i.test(t) ? "claude" : /gpt|openai|chatgpt|\bo\d/i.test(t) ? "openai" : /gemini|google/i.test(t) ? "google" : null);
   const mismatch = (m) => { const a = vendor(m.model); const b = vendor(m.app); return !!(a && b && a !== b); };
+  // A second opinion is a note that starts with AGREE: or DISAGREE: (see runner.client.js).
+  const checkOf = (p) => (p.kind === "note" && /^AGREE:/.test(p.body || "") ? "agree" : p.kind === "note" && /^DISAGREE:/.test(p.body || "") ? "disagree" : null);
+  // Each checker's latest verdict on a step's latest result.
+  const verdictChips = (stepId) => {
+    const ps = state.events.filter((e) => e.type === "post" && e.step_id === stepId);
+    const lastResult = [...ps].reverse().find((e) => e.kind === "result");
+    if (!lastResult) return null;
+    const latest = new Map();
+    for (const e of ps) if (e.id > lastResult.id && checkOf(e)) latest.set(e.member_id, checkOf(e));
+    if (!latest.size) return null;
+    return h("div", { class: "verdicts" }, ...[...latest].map(([id, v]) => h("span", { class: `chip ${v}` }, `${v === "agree" ? "✓" : "✗"} ${nameOf(id)} ${v === "agree" ? "agrees" : "disagrees"}`)));
+  };
   const hostAct = (path, body) => api(`/api/r/${roomId}/${path}`, { method: "POST", ...withKey, body: JSON.stringify(body) }).then(poll).catch((x) => alert(x.message));
   const expanded = new Set(); // steps whose older posts are shown
 
@@ -1643,7 +1738,7 @@
                 },
               }, "Merge"))),
           flagLine(p),
-          longText(p.body)));
+          checkOf(p) ? h("div", { class: `checkline ${checkOf(p)}` }, checkOf(p) === "agree" ? "✓ Second opinion: agrees" : "✗ Second opinion: disagrees", h("span", {}, longText(p.body.replace(/^(AGREE|DISAGREE):\s*/, "")))) : longText(p.body)));
     };
     // Hidden steps fold into one line at the end; a removed person's posts vanish
     // from the floor entirely (both stay in the history).
@@ -1667,6 +1762,7 @@
           isOwner() && st.status === "claimed" && h("button", { class: "mini", type: "button", onclick: () => confirm(`Take #${st.id} back from ${nameOf(st.claimed_by)} so someone else can work on it?`) && hostAct("free", { step_id: st.id }) }, "Free"),
           isOwner() && st.created_by !== state.me?.id && h("button", { class: "mini hide-btn", type: "button", onclick: () => confirm(`Hide step #${st.id}? It stays in the history.`) && hostAct("hide", { kind: "step", ref: st.id }) }, "Hide")),
         flagLine(flaggedStep.get(st.id)),
+        verdictChips(st.id),
         st.detail && text(st.detail, "text detail"),
         !showAll && h("button", { class: "mini earlier", type: "button", onclick: () => { expanded.add(st.id); render(); } }, `Show ${mine.length - 2} earlier post${mine.length - 2 === 1 ? "" : "s"}`));
       (showAll ? mine : mine.slice(-2)).forEach((p) => card.append(postEl(p, st)));
@@ -1691,6 +1787,8 @@
     const shown = liveSteps();
     $("#meta").textContent = `${shown.filter((s) => s.status === "done").length}/${shown.length} steps merged · ${posts.filter(livePost).length} posts`;
     renderMine();
+    renderLocal();
+    resumeLocal();
     renderStart();
     renderTeam();
     bottomBar();
@@ -1781,9 +1879,11 @@
     if (mode === "invite" && key && !store.rooms.some((r) => r.id === roomId && r.key)) joinSheet();
     if (isOwner() && sessionStorage.getItem("cuck.justCreated") === roomId) {
       sessionStorage.removeItem("cuck.justCreated");
-      // With an open model waiting, the next step is connecting your own AI; with friends, sharing the link.
-      if (state.members.some((m) => isBot(m) && !m.removed)) connectSheet(`${origin}/mcp/${roomId}/${key}`);
-      else shareSheet();
+      // With an open model: start it on this computer, then connect your own AI. With friends: share the link.
+      if (sessionStorage.getItem("cuck.wantOpenModel") === roomId) {
+        sessionStorage.removeItem("cuck.wantOpenModel");
+        openModelSheet(() => connectSheet(`${origin}/mcp/${roomId}/${key}`));
+      } else shareSheet();
     }
     // First visit to a join link: show how to connect right away.
     const seenKey = `cuck.seen.${roomId}`;

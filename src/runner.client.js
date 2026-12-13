@@ -52,6 +52,11 @@ const agoText = (ts) => {
 // A check is posted as a note that starts with AGREE: or DISAGREE:, so people,
 // the page and other AIs can all read it.
 export const CHECK_RE = /^(AGREE|DISAGREE):/;
+// A result's stated confidence, written as "(confidence 80)" at its end.
+export const confidenceOf = (body) => {
+  const m = /\(confidence (\d{1,3})\)\s*$/.exec(body || "");
+  return m ? Number(m[1]) : null;
+};
 
 // What the open model sees each turn.
 export function buildView(state, me, last, role = "solver") {
@@ -65,7 +70,9 @@ export function buildView(state, me, last, role = "solver") {
   const held = steps.find((s) => s.status === "claimed" && s.claimed_by === me.id) || null;
   const heldHasResult = held && posts.some((p) => p.step_id === held.id && p.member_id === me.id && p.kind === "result" && p.ts >= (held.claimed_at || 0));
   // Results by others that this model hasn't checked yet (its check comes after the result).
-  const toCheck = posts.filter((p) => p.kind === "result" && p.member_id !== me.id && p.step_id && !posts.some((c) => c.member_id === me.id && c.step_id === p.step_id && c.id > p.id && CHECK_RE.test(c.body || "")));
+  // Least confident results first: that's where mistakes are most likely.
+  const toCheck = posts.filter((p) => p.kind === "result" && p.member_id !== me.id && p.step_id && !posts.some((c) => c.member_id === me.id && c.step_id === p.step_id && c.id > p.id && CHECK_RE.test(c.body || "")))
+    .sort((x, y) => (confidenceOf(x.body) ?? 101) - (confidenceOf(y.body) ?? 101));
 
   const lines = [`ROOM: ${state.title}`, "", "BRIEF (your task):", clip(state.brief, 4000), ""];
   if (role === "solver")

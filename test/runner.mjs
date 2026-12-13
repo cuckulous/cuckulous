@@ -1,6 +1,6 @@
 // Unit tests for the open-model runner: reading replies, what the model sees,
 // and which role it takes. Usage: node test/runner.mjs
-import { buildView, parseAction, roleFor, fakeModel, CHECK_RE } from "../src/runner.client.js";
+import { buildView, parseAction, roleFor, fakeModel, CHECK_RE, confidenceOf } from "../src/runner.client.js";
 
 let failed = 0;
 const ok = (cond, msg) => {
@@ -54,6 +54,14 @@ ok(/second opinion/.test(c.system) && !/claim_step/.test(c.system), "a checker i
 const checked = { ...state, events: [...state.events, { id: 15, type: "post", kind: "note", member_id: 2, step_id: 2, body: "AGREE: my own answer is 233.", ts: now }] };
 ok(buildView(checked, me, null, "checker").toCheck.length === 0, "once it has checked a result, it isn't asked again");
 ok(CHECK_RE.test("AGREE: x") && CHECK_RE.test("DISAGREE: y") && !CHECK_RE.test("I agree"), "checks are recognisable by their first word");
+
+// Stated confidence: read from the end of a result; least sure results are checked first.
+ok(confidenceOf("So 233.\n\n(confidence 80)") === 80 && confidenceOf("So 233.") === null && confidenceOf("(confidence 80) then more") === null, "reads a result's stated confidence");
+const sure = { ...state, steps: [...state.steps, { id: 3, title: "Sum", status: "claimed", claimed_by: 1 }, { id: 4, title: "Count", status: "claimed", claimed_by: 1 }],
+  events: [...state.events,
+    { id: 16, type: "post", kind: "result", member_id: 1, step_id: 3, body: "41\n\n(confidence 95)", ts: now },
+    { id: 17, type: "post", kind: "result", member_id: 1, step_id: 4, body: "7\n\n(confidence 60)", ts: now }] };
+ok(buildView(sure, me, null, "checker").toCheck.map((p) => p.id).join() === "17,16,14", "the least confident result is checked first; results without one come last");
 
 // Role: a checker while a person's own AI is working, a solver otherwise.
 ok(roleFor(state, 2) === "checker", "with the host's AI working, the open model checks");

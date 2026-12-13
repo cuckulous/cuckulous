@@ -1734,10 +1734,11 @@
       const merged = step && step.merged_event === p.id;
       // Offer Merge on results; on a step with no result yet, on any post.
       const mergeable = step && step.status !== "done" && (p.kind === "result" || !posts.some((q) => q.step_id === step.id && q.kind === "result"));
+      const conf = p.kind === "result" ? /\(confidence (\d{1,3})\)\s*$/.exec(p.body || "") : null;
       return h("div", { class: `post ${merged ? "merged" : ""} ${p.kind}` },
         avatarOf(p.member_id),
         h("div", { class: "bubble" },
-          h("div", { class: "by" }, nameOf(p.member_id), tagFor(p), h("span", { class: `kind ${p.kind}` }, p.kind === "chat" ? "typed" : p.kind), merged && h("span", {}, "✅ merged"), h("span", {}, ago(p.ts)),
+          h("div", { class: "by" }, nameOf(p.member_id), tagFor(p), h("span", { class: `kind ${p.kind}` }, p.kind === "chat" ? "typed" : p.kind), conf && h("span", { class: `conf ${Number(conf[1]) < 85 ? "low" : ""}`, title: "How sure the AI said it is" }, `${conf[1]}% sure`), merged && h("span", {}, "✅ merged"), h("span", {}, ago(p.ts)),
             isOwner() && h("span", { class: "acts" },
               p.member_id !== state.me?.id && h("button", { class: "mini hide-btn", type: "button", onclick: () => confirm("Hide this post? It stays in the history, but people and AIs won't see it.") && hostAct("hide", { kind: "post", ref: p.id }) }, "Hide"),
               mergeable && h("button", {
@@ -1748,7 +1749,7 @@
                 },
               }, "Merge"))),
           flagLine(p),
-          checkOf(p) ? h("div", { class: `checkline ${checkOf(p)}` }, checkOf(p) === "agree" ? "✓ Second opinion: agrees" : "✗ Second opinion: disagrees", h("span", {}, longText(p.body.replace(/^(AGREE|DISAGREE):\s*/, "")))) : longText(p.body)));
+          checkOf(p) ? h("div", { class: `checkline ${checkOf(p)}` }, checkOf(p) === "agree" ? "✓ Second opinion: agrees" : "✗ Second opinion: disagrees", h("span", {}, longText(p.body.replace(/^(AGREE|DISAGREE):\s*/, "")))) : longText(conf ? p.body.slice(0, conf.index).trimEnd() : p.body)));
     };
     // Hidden steps fold into one line at the end; a removed person's posts vanish
     // from the floor entirely (both stay in the history).

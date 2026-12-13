@@ -445,7 +445,9 @@ ok((await j(`/api/r/${room}/state`)).data.start_mode === "open", "rooms opened w
   const u = st.usage.find((x) => x.member_id === seat.data.id);
   ok(u && u.exact && u.read > 0 && u.wrote > 0, "its exact token counts come from the device");
   // As a checker (the default while a person's AI is working), it gives second opinions instead of taking steps.
-  const r2 = await call(host, "post", { step_id: 1, kind: "result", body: "Host's answer: 42." });
+  const r2 = await call(host, "post", { step_id: 1, kind: "result", body: "Host's answer: 42.", confidence: 72 });
+  const hostRes = (await j(`/api/r/${c.room_id}/state`)).data.events.find((e) => e.id === r2.data.post_id);
+  ok(/\n\n\(confidence 72\)$/.test(hostRes?.body || ""), "a result's stated confidence is saved in the post itself");
   const checker = runSeat({ base: BASE, roomId: c.room_id, key: seat.data.member_key, model: fakeModel("gpt-oss:20b"), shouldStop: () => stop, role: "checker" });
   let check;
   for (let i = 0; i < 40 && !check; i++) {

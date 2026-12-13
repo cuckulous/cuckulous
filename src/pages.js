@@ -385,6 +385,7 @@ details.more{margin:6px 0}details.more summary{cursor:pointer;font-weight:800;co
 .chip.agree{background:#E7F5E1;color:#25694A}
 .conf{font-size:11px;font-weight:800;padding:1px 7px;border-radius:99px;background:var(--hall);color:var(--mute)}
 .conf.low{background:#FFF1D6;color:#9A6200}
+.check.unsure{color:#9A6200;font-weight:800}
 .chip.disagree{background:#FDECEA;color:#A1281C}
 .pmodel.open{color:#6A4FE0}
 .ghost.wide{width:100%;margin:6px 0 4px}

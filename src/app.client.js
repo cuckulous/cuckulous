@@ -929,24 +929,32 @@
     // 2. Tokens: how much each model used, side by side.
     out.push(...tokensBlock(people));
 
-    // 3. Second opinions: how often an open model agreed with a result, and where it didn't.
+    // 3. Where to look: steps whose latest result a second opinion disputed, then
+    // results their own AI was less sure of. Both pointed at most mistakes in our tests.
     const checks = posts.filter((e) => checkOf(e));
-    if (checks.length) {
-      const agree = checks.filter((e) => checkOf(e) === "agree").length;
-      const disagreements = checks.filter((e) => checkOf(e) === "disagree");
-      const ledToChange = disagreements.filter((d) => posts.some((p) => p.step_id === d.step_id && p.kind === "result" && p.id > d.id)).length;
-      out.push(h("h4", {}, "Second opinions"),
-        h("div", { class: "toktotal" }, h("b", {}, `${agree}/${checks.length}`), h("span", {}, "checks agreed")),
-        disagreements.length ? h("p", { class: "score-note" }, `${disagreements.length} disagreement${disagreements.length === 1 ? "" : "s"}; ${ledToChange} led to a new result on that step.`) : null);
-      const disputed = steps.filter((st) => {
-        const ps = posts.filter((p) => p.step_id === st.id);
-        const lastResult = [...ps].reverse().find((p) => p.kind === "result");
-        const lastCheck = lastResult && [...ps].reverse().find((p) => p.id > lastResult.id && checkOf(p));
-        return lastCheck && checkOf(lastCheck) === "disagree";
-      });
-      for (const st of disputed)
-        out.push(h("button", { class: "trow", type: "button", onclick: () => goToStep(st.id) }, h("span", { class: "check" }, "✗"), title(st), h("span", { class: "tm" }, "disagreement: look again")));
-      out.push(h("p", { class: "score-note" }, "An open model works each result out on its own, then says whether it agrees. A disagreement doesn't mean the result is wrong, but it's the best place to look twice."));
+    const risky = [];
+    for (const st of steps) {
+      const ps = posts.filter((p) => p.step_id === st.id);
+      const lastResult = [...ps].reverse().find((p) => p.kind === "result");
+      if (!lastResult) continue;
+      const lastCheck = [...ps].reverse().find((p) => p.id > lastResult.id && checkOf(p));
+      const c = confOf(lastResult);
+      if (lastCheck && checkOf(lastCheck) === "disagree") risky.push({ st, rank: 0, mark: "✗", why: "a second opinion disagrees" });
+      else if (c != null && c < 85 && !(lastCheck && checkOf(lastCheck) === "agree")) risky.push({ st, rank: 1, mark: "?", why: `its AI was ${c}% sure` });
+    }
+    if (checks.length || risky.length) {
+      out.push(h("h4", {}, "Where to look"));
+      if (checks.length) {
+        const agree = checks.filter((e) => checkOf(e) === "agree").length;
+        const disagreements = checks.filter((e) => checkOf(e) === "disagree");
+        const ledToChange = disagreements.filter((d) => posts.some((p) => p.step_id === d.step_id && p.kind === "result" && p.id > d.id)).length;
+        out.push(h("div", { class: "toktotal" }, h("b", {}, `${agree}/${checks.length}`), h("span", {}, "second opinions agreed")),
+          disagreements.length ? h("p", { class: "score-note" }, `${disagreements.length} disagreement${disagreements.length === 1 ? "" : "s"}; ${ledToChange} led to a new result on that step.`) : null);
+      }
+      for (const r of risky.sort((a, b) => a.rank - b.rank))
+        out.push(h("button", { class: "trow", type: "button", onclick: () => goToStep(r.st.id) }, h("span", { class: `check ${r.rank ? "unsure" : ""}` }, r.mark), title(r.st), h("span", { class: "tm" }, r.why)));
+      if (!risky.length) out.push(h("p", { class: "muted" }, "Nothing disputed or unsure right now."));
+      out.push(h("p", { class: "score-note" }, "An open model works each result out on its own, then says whether it agrees. A disagreement, or an AI that wasn't sure, doesn't mean a result is wrong, but those are the places to look twice."));
     }
 
     // 4. The steps, and a box to add one.
@@ -1658,7 +1666,10 @@
   const vendor = (t) => (!t ? null : /claude|anthropic/i.test(t) ? "claude" : /gpt|openai|chatgpt|\bo\d/i.test(t) ? "openai" : /gemini|google/i.test(t) ? "google" : null);
   const mismatch = (m) => { const a = vendor(m.model); const b = vendor(m.app); return !!(a && b && a !== b); };
   // A second opinion is a note that starts with AGREE: or DISAGREE: (see runner.client.js).
-  const checkOf = (p) => (p.kind === "note" && /^AGREE:/.test(p.body || "") ? "agree" : p.kind === "note" && /^DISAGREE:/.test(p.body || "") ? "disagree" : null);
+  // A result's stated confidence, written at its end as "(confidence 80)".
+const CONF_RE = /\(confidence (\d{1,3})\)\s*$/;
+const confOf = (p) => { const m = p.kind === "result" && CONF_RE.exec(p.body || ""); return m ? Number(m[1]) : null; };
+const checkOf = (p) => (p.kind === "note" && /^AGREE:/.test(p.body || "") ? "agree" : p.kind === "note" && /^DISAGREE:/.test(p.body || "") ? "disagree" : null);
   // Each checker's latest verdict on a step's latest result.
   const verdictChips = (stepId) => {
     const ps = state.events.filter((e) => e.type === "post" && e.step_id === stepId);
@@ -1734,7 +1745,7 @@
       const merged = step && step.merged_event === p.id;
       // Offer Merge on results; on a step with no result yet, on any post.
       const mergeable = step && step.status !== "done" && (p.kind === "result" || !posts.some((q) => q.step_id === step.id && q.kind === "result"));
-      const conf = p.kind === "result" ? /\(confidence (\d{1,3})\)\s*$/.exec(p.body || "") : null;
+      const conf = p.kind === "result" ? CONF_RE.exec(p.body || "") : null;
       return h("div", { class: `post ${merged ? "merged" : ""} ${p.kind}` },
         avatarOf(p.member_id),
         h("div", { class: "bubble" },

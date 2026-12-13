@@ -412,6 +412,51 @@ r = await call(ojHost, "claim_step", { step_id: 1 });
 ok(!r.isError, "on_join: after the start, the host's AI can work");
 ok((await j(`/api/r/${room}/state`)).data.start_mode === "open", "rooms opened without a mode keep v0's behaviour (open)");
 
+// ---- open models on standby: your AI plus an open model, no second person ----
+const sb = await j("/api/standby");
+if (!sb.data?.available) {
+  ok(true, "open models aren't set up on this server (run with --env test or a Workers AI binding to test them)");
+} else {
+  ok(sb.data.models.some((m) => m.id === sb.data.default), "the site lists the open models a host can add");
+  const c = (await j("/api/rooms", { method: "POST", body: JSON.stringify({ code: CODE, title: "Standby", brief: "Find $x$ and $y$.", name: "Hana", start_mode: "on_join", standby_model: sb.data.default }) })).data;
+  ok(c.standby?.ok, "a host can open a room with an open model on standby");
+  const asHost = (action, body) => j(`/api/r/${c.room_id}/${action}`, { method: "POST", headers: { "x-key": c.owner_key }, body: JSON.stringify(body) });
+  let st = (await j(`/api/r/${c.room_id}/state`)).data;
+  const bot = st.members.find((m) => m.kind === "standby");
+  ok(bot && bot.icon === "🤖" && bot.model && st.started === false, "the open model has a seat, but waits for the host's AI");
+  await asHost("step", { title: "Find x" });
+  await asHost("step", { title: "Find y" });
+  const host = await connect(`${BASE}/mcp/${c.room_id}/${c.owner_key}`);
+  r = await call(host, "read_room", {});
+  ok(r.data.members.some((m) => m.open_model_on_standby), "other AIs can see which member is an open model");
+  st = (await j(`/api/r/${c.room_id}/state`)).data;
+  ok(st.started, "the host's AI arriving starts the room: no second person needed");
+  r = await call(host, "claim_step", { step_id: 2 });
+  ok(!r.isError, "the host's AI takes a step");
+  let botPost = null;
+  for (let i = 0; i < 40 && !botPost; i++) {
+    await new Promise((res) => setTimeout(res, 500));
+    st = (await j(`/api/r/${c.room_id}/state`)).data;
+    botPost = st.events.find((e) => e.type === "post" && e.member_id === bot.id && e.kind === "result");
+  }
+  ok(botPost && botPost.step_id === 1, "the open model claims the open step and posts a result on its own");
+  ok(st.events.some((e) => e.type === "claimed" && e.member_id === bot.id && e.model === bot.model), "its work is labelled with its model");
+  const use = (id) => st.usage.find((u) => u.member_id === id);
+  ok(use(bot.id)?.calls > 0 && use(bot.id).read > 0 && use(bot.id).wrote > 0, "the open model's tokens are counted");
+  const hostId = st.members.find((m) => m.role === "owner").id;
+  ok(use(hostId)?.read > 0 && use(hostId).wrote > 0 && use(hostId).exact === false, "a connected AI's room traffic is counted, marked as an estimate");
+  r = await call(host, "merge_step", { step_id: 1, post_id: botPost.id });
+  ok(!r.isError, "the host merges the open model's result");
+  ok((await asHost("standby", { model: sb.data.default })).data?.name === `${bot.name} 2`, "a second copy of a model gets its own name");
+  ok((await asHost("standby", { model: "not-a-model" })).status === 400, "only listed open models can be added");
+  await asHost("standby", { model: sb.data.models[1].id });
+  ok((await asHost("standby", { model: sb.data.default })).status === 400, "a room holds at most 3 open models");
+  const guest = (await j(`/api/r/${c.room_id}/invite`, { method: "POST", headers: { "x-key": c.owner_key }, body: JSON.stringify({ name: "Gil" }) })).data;
+  ok((await j(`/api/r/${c.room_id}/standby`, { method: "POST", headers: { "x-key": guest.member_key }, body: JSON.stringify({ model: sb.data.default }) })).status === 400, "only the host can add an open model");
+  ok((await asHost("remove", { member_id: bot.id })).status === 200 && !(await j(`/api/r/${c.room_id}/state`)).data.members.find((m) => m.id === bot.id && !m.removed), "the host can remove an open model like anyone else");
+  await host.close();
+}
+
 for (const p of [`/r/${room}`, `/r/${room}/join`, `/r/${room}/admin`, "/", "/app.js", "/style.css"]) {
   const res = await fetch(BASE + p);
   ok(res.status === 200, `GET ${p.length > 30 ? p.slice(0, 30) + "…" : p}`);

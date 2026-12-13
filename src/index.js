@@ -4,6 +4,7 @@ import { handleMcp, INSTRUCTIONS, TOOLS } from "./mcp.js";
 import { homePage, roomPage, notFound, STYLE } from "./pages.js";
 import APP_JS from "./app.client.js";
 import { findSecret } from "./scan.js";
+import { STANDBY_MODELS, DEFAULT_STANDBY, STANDBY_LIMITS, NEURON_PRICE_PER_1000 } from "./standby.js";
 
 export { Room, Directory };
 
@@ -82,6 +83,17 @@ export default {
         tools: TOOLS.map((t) => ({ name: t.name, title: t.title, description: t.description })),
       });
 
+    // The open models a host can add, and how much of today's free allowance is left.
+    if (method === "GET" && url.pathname === "/api/standby") {
+      const used = env.STANDBY_FAKE ? 0 : await hallway(env).spentToday().catch(() => 0);
+      return json({
+        available: !!(env.AI || env.STANDBY_FAKE),
+        default: DEFAULT_STANDBY,
+        models: STANDBY_MODELS.map(({ id, name, maker, note }) => ({ id, name, maker, note })),
+        today: { neurons_used: Math.round(used), neurons_cap: Number(env.STANDBY_DAILY_NEURONS) || STANDBY_LIMITS.dailyNeurons, free_per_day: 10_000, usd_per_1000: NEURON_PRICE_PER_1000 },
+      });
+    }
+
     // Public rooms for the hallway (private rooms are never listed).
     if (method === "GET" && url.pathname === "/api/rooms") {
       const topic = url.searchParams.get("topic") || "";
@@ -121,7 +133,9 @@ export default {
         joinPolicy: b.join_policy === "open" ? "open" : "approve",
       });
       if (r.error) return json(r, 500);
-      return json({ room_id: roomId, owner_key: ownerKey, visibility, ...(inviteCode ? { invite_code: inviteCode } : {}) });
+      // "My AI + an open model": the open model joins now and starts with the host's AI.
+      const standby = b.standby_model ? await stubFor(env, roomId).addStandby(await sha256(ownerKey), String(b.standby_model)) : null;
+      return json({ room_id: roomId, owner_key: ownerKey, visibility, ...(inviteCode ? { invite_code: inviteCode } : {}), ...(standby ? { standby } : {}) });
     }
 
     // Room API: /api/r/<room>/<action>
@@ -186,6 +200,7 @@ export default {
         if (action === "admit") return out(await stub.admit(keyHash, Number(b.member_id), b.accept === true));
         if (action === "hide") return out(await stub.hide(keyHash, String(b.kind || ""), Number(b.ref), b.hidden !== false));
         if (action === "free") return out(await stub.free(keyHash, Number(b.step_id)));
+        if (action === "standby") return out(await stub.addStandby(keyHash, String(b.model || "")));
         if (action === "link") return out(await stub.addLink(keyHash, b.title, b.url));
         if (action === "unlink") return out(await stub.removeLink(keyHash, Number(b.link_id)));
         if (action === "step") return out(await stub.addStep(keyHash, b.title, b.detail));

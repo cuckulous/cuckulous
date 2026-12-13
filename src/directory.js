@@ -8,6 +8,17 @@ export class Directory extends DurableObject {
     super(ctx, env);
     this.sql = ctx.storage.sql;
     this.sql.exec("CREATE TABLE IF NOT EXISTS rooms(id TEXT PRIMARY KEY, topic TEXT, last_ts INTEGER, card TEXT)");
+    // Workers AI "neurons" the open models used, per UTC day, for the whole site.
+    this.sql.exec("CREATE TABLE IF NOT EXISTS neurons(day TEXT PRIMARY KEY, used REAL)");
+  }
+
+  async spend(n) {
+    const day = new Date().toISOString().slice(0, 10);
+    this.sql.exec("INSERT INTO neurons(day, used) VALUES (?, ?) ON CONFLICT(day) DO UPDATE SET used = used + excluded.used", day, Number(n) || 0);
+  }
+  async spentToday() {
+    const day = new Date().toISOString().slice(0, 10);
+    return this.sql.exec("SELECT COALESCE(SUM(used), 0) AS n FROM neurons WHERE day = ?", day).one().n;
   }
 
   async upsert(id, card) {

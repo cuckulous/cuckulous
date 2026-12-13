@@ -1,6 +1,6 @@
 // Unit tests for the open-model runner: reading replies, what the model sees,
 // and which role it takes. Usage: node test/runner.mjs
-import { buildView, parseAction, roleFor, fakeModel, CHECK_RE, confidenceOf } from "../src/runner.client.js";
+import { buildView, parseAction, roleFor, fakeModel, CHECK_RE, confidenceOf, redact } from "../src/runner.client.js";
 
 let failed = 0;
 const ok = (cond, msg) => {
@@ -72,6 +72,9 @@ ok(roleFor(alone, 2) === "solver", "with nobody else's AI working, the open mode
 const fm = fakeModel();
 ok(JSON.parse((await fm.think(c.system, c.user)).text).action === "check", "the stand-in checks when it's a checker");
 ok(JSON.parse((await fm.think(v.system, v.user)).text).action === "post", "the stand-in posts its result when it holds a step");
+
+// Provider errors can echo part of a key; the room never gets one.
+ok(!/gsk_abc|sk-or-v1|hf_xyz|secrettoken/.test(redact("401 Invalid API Key gsk_abcdef123456 / sk-or-v1-aaaabbbbcccc / hf_xyzxyzxyz / Bearer secrettoken")) && /Invalid API Key/.test(redact("401 Invalid API Key gsk_abcdef123456")), "error notes have keys removed before they reach the room");
 
 console.log(failed ? `${failed} FAILED` : "ALL PASS");
 process.exit(failed ? 1 : 0);
